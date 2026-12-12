@@ -1,0 +1,18 @@
+{
+  "platform": "windows-native",
+  "python_exe": "C:\\path\\to\\arcangel-env\\python.exe",
+  "server_py": "windows\\arcangel_win_server.py",
+  "lib_dll": "build\\inkling.dll",
+  "model": "C:\\path\\to\\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "log": "arcangel.log",
+  "n_ctx": 262144,
+  "cache_slots": 0,
+  "kv_bits": 4,
+  "chunk": 512,
+  "cpu_threads": 10,
+  "mtp_k": 3,
+  "moe_topk": 6,
+  "moe_topk_calib": 1,
+  "port": 8082,
+  "name": "qwen4-35b-a3b"
+}

@@ -1,0 +1,26 @@
+/build*/
+server/.venv/
+__pycache__/
+# downloaded by install.sh (tokenizer and chat template of thinkingmachines/Inkling-2-Mini)
+server/tokenizer.json
+server/chat_template.jinja
+*.gguf
+# llama.cpp answer keys for the developer tests (large; regenerate with ref-dump)
+/ref/
+bench/logs/
+bench/requests/
+src.bak*/
+/deploy/
+/.env
+
+# Windows local config & build outputs
+windows/config.json
+build/
+build-*/
+env/
+*.dll
+*.exe
+*.lib
+*.pdb
+*.log
+*.bak

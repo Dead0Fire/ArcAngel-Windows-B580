@@ -1,0 +1,11 @@
+ArcAngel-Windows-B580 is a native Windows 11 fork of ArcAngel (https://github.com/itstxl/arcangel), MIT License, Copyright (c) 2026 itstxl.
+
+Upstream third-party acknowledgements (preserved verbatim):
+- src/quant_tables.h: quantisation lookup tables generated from ggml (llama.cpp, ggml/src/ggml-common.h),
+  MIT License, Copyright (c) 2023-2026 The ggml authors.
+- SPEC.md and the forward pass follow llama.cpp's Inkling 2 implementation (MIT License, The ggml authors).
+
+Additional research & references implemented in this fork:
+- Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs (arXiv:2612.13386, Benedikt Ebing & Goran Glavaš)
+- SGLang PR #57197 (MoE top-k norm calibration / token_alpha)
+- DFlash2 block-diffusion speculative drafting for Qwen4-35B-A3B (incoai/Qwen4-35B-A3B-DFlash2)
