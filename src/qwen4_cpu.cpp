@@ -1,4 +1,5 @@
 #include "qwen4_cpu.h"
+#include "quant_tables.h"
 
 #include <immintrin.h>
 #ifdef _WIN32
@@ -28,8 +29,42 @@ namespace ink::qwen4 {
 
 namespace {
 
-// the repacked expert layouts of qwen4.cpp (lossless planes of the file's K-quant blocks)
+// the repacked & raw expert layouts of qwen4.cpp
+constexpr uint32_t IQ2_XXS = 16, IQ2_XS = 17, IQ2_S = 22, IQ1_M = 29;
+constexpr uint32_t IQ2_XXSE = 2016, IQ2_XSE = 2017, IQ2_SE = 2022, IQ1_ME = 2029;
+constexpr uint32_t IQ3_XXSR = 2018, IQ3_SR = 2021, IQ4_XSR = 2023;
 constexpr uint32_t Q4_KE = 2032, Q5_KE = 2033, Q6_KE = 2034;
+
+inline uint16_t rd16c(const uint8_t * p) { return (uint16_t) (p[0] | (p[1] << 8)); }
+inline uint32_t rd32c(const uint8_t * p) {
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+}
+inline uint32_t ksign8c(uint32_t s7) { return s7 | ((uint32_t) (__builtin_popcount(s7) & 1) << 7); }
+inline uint32_t byte_mask4c(uint32_t m4) {
+    return ((m4 & 1u) ? 0xFFu : 0u) | ((m4 & 2u) ? 0xFF00u : 0u) | ((m4 & 4u) ? 0xFF0000u : 0u) | ((m4 & 8u) ? 0xFF000000u : 0u);
+}
+inline uint32_t signed4c(uint32_t g, uint32_t mask) { return (g ^ mask) + (mask & 0x01010101u); }
+
+// signed int8[32] w . signed int8[32] x -> two int32 sums (lo 16, hi 16) via AVX2 abs/sign + maddubs (exact for |w| <= 127)
+__attribute__((target("avx2,fma"))) inline void sdot32_split(__m256i w, __m256i x, int & s0, int & s1) {
+    const __m256i aw = _mm256_abs_epi8(w);
+    const __m256i sx = _mm256_sign_epi8(x, w);
+    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), _mm256_set1_epi16(1));
+    const __m128i lo = _mm256_castsi256_si128(p), hi = _mm256_extracti128_si256(p, 1);
+    const __m128i lo2 = _mm_add_epi32(lo, _mm_shuffle_epi32(lo, 0x4E));
+    s0 = _mm_cvtsi128_si32(_mm_add_epi32(lo2, _mm_shuffle_epi32(lo2, 0xB1)));
+    const __m128i hi2 = _mm_add_epi32(hi, _mm_shuffle_epi32(hi, 0x4E));
+    s1 = _mm_cvtsi128_si32(_mm_add_epi32(hi2, _mm_shuffle_epi32(hi2, 0xB1)));
+}
+
+__attribute__((target("avx2,fma"))) inline int sdot32_all(__m256i w, __m256i x) {
+    const __m256i aw = _mm256_abs_epi8(w);
+    const __m256i sx = _mm256_sign_epi8(x, w);
+    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), _mm256_set1_epi16(1));
+    __m128i a = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
+    a = _mm_add_epi32(a, _mm_shuffle_epi32(a, 0x4E));
+    return _mm_cvtsi128_si32(_mm_add_epi32(a, _mm_shuffle_epi32(a, 0xB1)));
+}
 
 inline void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
     if (j < 4) {
@@ -201,10 +236,235 @@ __attribute__((target("avx2,fma,f16c"))) void row_q6(const uint8_t * mat, int R,
     for (int t = 0; t < nt; ++t) out[t] += res[t];
 }
 
+// AVX2/FMA row dot products for IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXSR, IQ3_SR, IQ4_XSR
+template <uint32_t FMT, int nt>
+__attribute__((target("avx2,fma,f16c"))) void row_iq(const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
+    const size_t nb = cols / 32, nsb = cols / 256;
+    float acc[nt];
+    for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
+
+    const uint8_t * p0 = nullptr, * p1 = nullptr, * p2 = nullptr;
+    if constexpr (FMT == IQ3_XXSR) {
+        p0 = mat + (size_t) r * nb * 8;
+        p1 = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+        p2 = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 2;
+    } else if constexpr (FMT == IQ3_SR) {
+        p0 = mat + (size_t) r * nb * 8;
+        p1 = mat + (size_t) R * nb * 8 + (size_t) r * nb * 4;
+        p2 = mat + (size_t) R * nb * 12 + (size_t) r * nsb * 14;
+    } else if constexpr (FMT == IQ4_XSR) {
+        p0 = mat + (size_t) r * nb * 16;
+        p1 = mat + (size_t) R * nb * 16 + (size_t) r * nsb * 8;
+    } else if constexpr (FMT == IQ2_XXS) {
+        p0 = mat + (size_t) r * nsb * 66;
+    } else if constexpr (FMT == IQ2_XXSE) {
+        p0 = mat + (size_t) r * nb * 8;
+        p1 = mat + (size_t) R * nb * 8 + (size_t) r * nsb * 2;
+    } else if constexpr (FMT == IQ2_XS) {
+        p0 = mat + (size_t) r * nsb * 74;
+    } else if constexpr (FMT == IQ2_XSE) {
+        p0 = mat + (size_t) r * nb * 8;
+        p1 = mat + (size_t) R * nb * 8 + (size_t) r * nsb * 10;
+    } else if constexpr (FMT == IQ2_S) {
+        p0 = mat + (size_t) r * nsb * 82;
+    } else if constexpr (FMT == IQ2_SE) {
+        p0 = mat + (size_t) r * nb * 8;
+        p1 = mat + (size_t) R * nb * 8 + (size_t) r * nsb * 18;
+    } else if constexpr (FMT == IQ1_M) {
+        p0 = mat + (size_t) r * nsb * 56;
+    } else if constexpr (FMT == IQ1_ME) {
+        p0 = mat + (size_t) r * nb * 4;
+        p1 = mat + (size_t) R * nb * 4 + (size_t) r * nb * 2;
+        p2 = mat + (size_t) R * nb * 6 + (size_t) r * nsb * 8;
+    }
+
+    for (size_t ib = 0; ib < nb; ++ib) {
+        alignas(32) uint32_t ww[8];
+        float s0 = 0.0f, s1 = 0.0f;
+        constexpr bool split_sc = (FMT == IQ2_XS || FMT == IQ2_XSE || FMT == IQ2_S || FMT == IQ2_SE || FMT == IQ1_M || FMT == IQ1_ME);
+        if constexpr (FMT == IQ3_XXSR) {
+            uint64_t qs;
+            std::memcpy(&qs, p0 + 8 * ib, 8);
+            const uint32_t a = rd32c(p1 + 4 * ib);
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sg = ksign8c((a >> (7 * l)) & 127);
+                ww[2 * l]     = signed4c(ink::tables::iq3xxs_grid[(qs >> (16 * l)) & 0xFF], byte_mask4c(sg & 0xF));
+                ww[2 * l + 1] = signed4c(ink::tables::iq3xxs_grid[(qs >> (16 * l + 8)) & 0xFF], byte_mask4c(sg >> 4));
+            }
+            s0 = h2f(p2 + 2 * (ib / 8)) * (0.5f + (float) (a >> 28)) * 0.5f;
+        } else if constexpr (FMT == IQ3_SR) {
+            uint64_t qs;
+            std::memcpy(&qs, p0 + 8 * ib, 8);
+            const uint32_t sg = rd32c(p1 + 4 * ib);
+            const uint8_t * mt = p2 + 14 * (ib / 8);
+            const int c = (int) (ib % 8);
+            const uint32_t qh = mt[c];
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t s = (sg >> (8 * l)) & 0xFF;
+                const uint32_t i0 = (uint32_t) ((qs >> (16 * l)) & 0xFF), i1 = (uint32_t) ((qs >> (16 * l + 8)) & 0xFF);
+                ww[2 * l]     = signed4c(ink::tables::iq3s_grid[i0 | ((qh << (8 - 2 * l)) & 256)], byte_mask4c(s & 0xF));
+                ww[2 * l + 1] = signed4c(ink::tables::iq3s_grid[i1 | ((qh << (7 - 2 * l)) & 256)], byte_mask4c(s >> 4));
+            }
+            s0 = h2f(mt + 12) * (float) (1 + 2 * ((mt[8 + c / 2] >> (4 * (c % 2))) & 0xF));
+        } else if constexpr (FMT == IQ4_XSR) {
+            const uint8_t * qw = p0 + 16 * ib;
+            const uint8_t * mt = p1 + 8 * (ib / 8);
+            const int c = (int) (ib % 8);
+            const uint32_t sh = rd16c(mt + 2);
+            const int ls = ((mt[4 + c / 2] >> (4 * (c % 2))) & 0xF) | (((sh >> (2 * c)) & 3) << 4);
+            int8_t * wb = (int8_t *) ww;
+            for (int j = 0; j < 16; ++j) {
+                wb[j]      = ink::tables::kvalues_iq4nl[qw[j] & 0xF];
+                wb[16 + j] = ink::tables::kvalues_iq4nl[qw[j] >> 4];
+            }
+            s0 = h2f(mt) * (float) (ls - 32);
+        } else if constexpr (FMT == IQ2_XXS) {
+            const uint8_t * b = p0 + (ib / 8) * 66;
+            const int c = (int) (ib % 8);
+            const uint32_t a0 = rd32c(b + 2 + 8 * c), a1 = rd32c(b + 6 + 8 * c);
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = ink::tables::iq2xxs_grid[(a0 >> (8 * l)) & 0xFF];
+                const uint32_t sg = ksign8c((a1 >> (7 * l)) & 127);
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg >> 4));
+            }
+            s0 = h2f(b) * (0.5f + (float) (a1 >> 28)) * 0.25f;
+        } else if constexpr (FMT == IQ2_XXSE) {
+            const uint32_t a0 = rd32c(p0 + 8 * ib), a1 = rd32c(p0 + 8 * ib + 4);
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = ink::tables::iq2xxs_grid[(a0 >> (8 * l)) & 0xFF];
+                const uint32_t sg = ksign8c((a1 >> (7 * l)) & 127);
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg >> 4));
+            }
+            s0 = h2f(p1 + 2 * (ib / 8)) * (0.5f + (float) (a1 >> 28)) * 0.25f;
+        } else if constexpr (FMT == IQ2_XS) {
+            const uint8_t * b = p0 + (ib / 8) * 74;
+            const int c = (int) (ib % 8);
+            const float d = h2f(b);
+            const uint8_t s = b[66 + c];
+            s0 = d * (0.5f + (float) (s & 0xF)) * 0.25f;
+            s1 = d * (0.5f + (float) (s >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t v = rd16c(b + 2 + 2 * (4 * c + l));
+                const uint64_t g = ink::tables::iq2xs_grid[v & 511];
+                const uint32_t sg = ksign8c(v >> 9);
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg >> 4));
+            }
+        } else if constexpr (FMT == IQ2_XSE) {
+            const uint8_t * mt = p1 + 10 * (ib / 8);
+            const float d = h2f(mt + 8);
+            const uint8_t s = mt[ib % 8];
+            s0 = d * (0.5f + (float) (s & 0xF)) * 0.25f;
+            s1 = d * (0.5f + (float) (s >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t v = rd16c(p0 + 8 * ib + 2 * l);
+                const uint64_t g = ink::tables::iq2xs_grid[v & 511];
+                const uint32_t sg = ksign8c(v >> 9);
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg >> 4));
+            }
+        } else if constexpr (FMT == IQ2_S) {
+            const uint8_t * b = p0 + (ib / 8) * 82;
+            const int c = (int) (ib % 8);
+            const float d = h2f(b);
+            const uint8_t * qs = b + 2 + 4 * c, * sg = b + 34 + 4 * c;
+            const uint32_t qh = b[66 + c];
+            const uint8_t s = b[74 + c];
+            s0 = d * (0.5f + (float) (s & 0xF)) * 0.25f;
+            s1 = d * (0.5f + (float) (s >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = ink::tables::iq2s_grid[qs[l] | ((qh << (8 - 2 * l)) & 0x300)];
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg[l] & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg[l] >> 4));
+            }
+        } else if constexpr (FMT == IQ2_SE) {
+            const uint8_t * qs = p0 + 8 * ib, * sg = qs + 4;
+            const uint8_t * mt = p1 + 18 * (ib / 8);
+            const int c = (int) (ib % 8);
+            const uint32_t qh = mt[c];
+            const uint8_t s = mt[8 + c];
+            const float d = h2f(mt + 16);
+            s0 = d * (0.5f + (float) (s & 0xF)) * 0.25f;
+            s1 = d * (0.5f + (float) (s >> 4)) * 0.25f;
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = ink::tables::iq2s_grid[qs[l] | ((qh << (8 - 2 * l)) & 0x300)];
+                ww[2 * l]     = signed4c((uint32_t) g, byte_mask4c(sg[l] & 0xF));
+                ww[2 * l + 1] = signed4c((uint32_t) (g >> 32), byte_mask4c(sg[l] >> 4));
+            }
+        } else if constexpr (FMT == IQ1_M) {
+            const uint8_t * b = p0 + (ib / 8) * 56;
+            const int c = (int) (ib % 8);
+            const uint16_t sc0 = rd16c(b + 48), sc1 = rd16c(b + 50), sc2 = rd16c(b + 52), sc3 = rd16c(b + 54);
+            const uint16_t du16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            const float d = _cvtsh_ss(du16);
+            const uint16_t sci = rd16c(b + 48 + 2 * (c / 2));
+            const int sh = 6 * (c & 1);
+            s0 = d * (float) (2 * ((sci >> (sh + 0)) & 7) + 1) * 0.125f;
+            s1 = d * (float) (2 * ((sci >> (sh + 3)) & 7) + 1) * 0.125f;
+            const uint8_t * qs = b + 4 * c, * qh = b + 32 + 2 * c;
+            int8_t * wb = (int8_t *) ww;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t qhb = qh[l >> 1];
+                const uint32_t idx = qs[l] | (((uint32_t) qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+                const int8_t dlt = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? (int8_t) -1 : (int8_t) 1;
+                const uint64_t g = ink::tables::iq1s_grid[idx];
+                const int8_t * gb = (const int8_t *) &g;
+                for (int j = 0; j < 8; ++j) wb[8 * l + j] = (int8_t) (gb[j] * 8 + dlt);
+            }
+        } else if constexpr (FMT == IQ1_ME) {
+            const uint8_t * qs = p0 + 4 * ib, * qh = p1 + 2 * ib, * sc = p2 + 8 * (ib / 8);
+            const int c = (int) (ib % 8);
+            const uint16_t sc0 = rd16c(sc), sc1 = rd16c(sc + 2), sc2 = rd16c(sc + 4), sc3 = rd16c(sc + 6);
+            const uint16_t du16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            const float d = _cvtsh_ss(du16);
+            const uint16_t sci = rd16c(sc + 2 * (c / 2));
+            const int sh = 6 * (c & 1);
+            s0 = d * (float) (2 * ((sci >> (sh + 0)) & 7) + 1) * 0.125f;
+            s1 = d * (float) (2 * ((sci >> (sh + 3)) & 7) + 1) * 0.125f;
+            int8_t * wb = (int8_t *) ww;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t qhb = qh[l >> 1];
+                const uint32_t idx = qs[l] | (((uint32_t) qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+                const int8_t dlt = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? (int8_t) -1 : (int8_t) 1;
+                const uint64_t g = ink::tables::iq1s_grid[idx];
+                const int8_t * gb = (const int8_t *) &g;
+                for (int j = 0; j < 8; ++j) wb[8 * l + j] = (int8_t) (gb[j] * 8 + dlt);
+            }
+        }
+        const __m256i wv = _mm256_load_si256((const __m256i *) ww);
+        for (int t = 0; t < nt; ++t) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *) (x[t].q + ib * 32));
+            if constexpr (split_sc) {
+                int i0, i1;
+                sdot32_split(wv, xv, i0, i1);
+                acc[t] += x[t].d[ib] * (s0 * (float) i0 + s1 * (float) i1);
+            } else {
+                acc[t] += x[t].d[ib] * s0 * (float) sdot32_all(wv, xv);
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] += acc[t];
+}
+
 template <int nt> void row_dot_t(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, const XK * x, float * out) {
-    if (fmt == Q4_KE) row_q45<false, nt>(mat, R, cols, r, x, out);
-    else if (fmt == Q5_KE) row_q45<true, nt>(mat, R, cols, r, x, out);
-    else row_q6<nt>(mat, R, cols, r, x, out);
+    switch (fmt) {
+        case Q4_KE:    row_q45<false, nt>(mat, R, cols, r, x, out); break;
+        case Q5_KE:    row_q45<true, nt>(mat, R, cols, r, x, out); break;
+        case Q6_KE:    row_q6<nt>(mat, R, cols, r, x, out); break;
+        case IQ3_XXSR: row_iq<IQ3_XXSR, nt>(mat, R, cols, r, x, out); break;
+        case IQ3_SR:   row_iq<IQ3_SR, nt>(mat, R, cols, r, x, out); break;
+        case IQ4_XSR:  row_iq<IQ4_XSR, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_XXS:  row_iq<IQ2_XXS, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_XXSE: row_iq<IQ2_XXSE, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_XS:   row_iq<IQ2_XS, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_XSE:  row_iq<IQ2_XSE, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_S:    row_iq<IQ2_S, nt>(mat, R, cols, r, x, out); break;
+        case IQ2_SE:   row_iq<IQ2_SE, nt>(mat, R, cols, r, x, out); break;
+        case IQ1_M:    row_iq<IQ1_M, nt>(mat, R, cols, r, x, out); break;
+        case IQ1_ME:   row_iq<IQ1_ME, nt>(mat, R, cols, r, x, out); break;
+    }
 }
 
 void row_dot(uint32_t fmt, const uint8_t * mat, int R, int cols, int r, int nt, const XK * x, float * out) {
@@ -254,13 +514,18 @@ __attribute__((target("avx2,fma"))) void quant_k(const float * v, int n, int8_t 
 
 }  // namespace
 
+static bool cpu_fmt_ok(uint32_t f) {
+    return f == Q4_KE || f == Q5_KE || f == Q6_KE || f == IQ3_XXSR || f == IQ3_SR || f == IQ4_XSR ||
+           f == IQ2_XXS || f == IQ2_XS || f == IQ2_S || f == IQ1_M ||
+           f == IQ2_XXSE || f == IQ2_XSE || f == IQ2_SE || f == IQ1_ME;
+}
+
 bool CpuMoe::supports(uint32_t g, uint32_t d) {
 #ifdef _WIN32
-    return win_has_avx2_fma_f16c() && (g == Q4_KE || g == Q5_KE) &&
-           (d == Q4_KE || d == Q5_KE || d == Q6_KE);
+    return win_has_avx2_fma_f16c() && cpu_fmt_ok(g) && cpu_fmt_ok(d);
 #else
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && (g == Q4_KE || g == Q5_KE) &&
-           (d == Q4_KE || d == Q5_KE || d == Q6_KE);
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") &&
+           cpu_fmt_ok(g) && cpu_fmt_ok(d);
 #endif
 }
 

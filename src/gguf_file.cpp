@@ -28,7 +28,7 @@ const TypeInfo * type_info(uint32_t type) {
         {18, {"IQ3_XXS", 256, 98}}, {19, {"IQ1_S", 256, 50}},  {22, {"IQ2_S", 256, 82}},
         {23, {"IQ4_XS", 256, 136}}, {39, {"MXFP4", 32, 17}},  {40, {"NVFP4", 64, 36}},
         {20, {"IQ4_NL", 32, 18}},   {21, {"IQ3_S", 256, 110}},
-        {42, {"Q2_0", 64, 18}},
+        {29, {"IQ1_M", 256, 56}},   {42, {"Q2_0", 64, 18}},
     };
     auto it = table.find(type);
     return it == table.end() ? nullptr : &it->second;

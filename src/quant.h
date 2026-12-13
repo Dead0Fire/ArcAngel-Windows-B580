@@ -14,7 +14,7 @@ namespace ink::q {
 
 enum Type : uint32_t {
     F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
-    IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40,
+    IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, BF16 = 30, MXFP4 = 39, NVFP4 = 40,
     Q2_0 = 42,
     // repacked layouts (kernel formats, never in a file): values in one aligned plane, scales in another
     Q5_0R = 1006,    // low nibbles (16B/32); qh u32 (4B/32); f16 d (2B/32)
@@ -86,6 +86,7 @@ constexpr BlockShape shape(uint32_t t) {
         case IQ2_XS: return {256, 74};
         case IQ3_XXS: return {256, 98};
         case IQ1_S: return {256, 50};
+        case IQ1_M: return {256, 56};
         case IQ2_S: return {256, 82};
         case IQ4_XS: return {256, 136};
         case IQ4_NL: return {32, 18};
@@ -254,6 +255,26 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             const uint8_t * qs = b + 2 + 4 * chunk;
             for (int l = 0; l < 4; ++l) {
                 const uint64_t grid = T.iq1s[qs[l] | (((qh >> (3 * l)) & 7) << 8)];
+                for (int j = 0; j < 8; ++j) out(8 * l + j, dl * ((float) (int8_t) byte_of(grid, j) + delta));
+            }
+            break;
+        }
+        case IQ1_M: {  // qs[32], qh[16], scales[8] (block_iq1_m, 56 bytes / 256 values)
+            const uint16_t sc0 = rd16(b + 48), sc1 = rd16(b + 50), sc2 = rd16(b + 52), sc3 = rd16(b + 54);
+            const uint16_t du16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            const float d = (float) sycl::bit_cast<sycl::half>(du16);
+            const uint16_t sci = rd16(b + 48 + 2 * (chunk / 2));
+            const int sh = 6 * (chunk & 1);
+            const float dl1 = d * (float) (2 * ((sci >> (sh + 0)) & 7) + 1);
+            const float dl2 = d * (float) (2 * ((sci >> (sh + 3)) & 7) + 1);
+            const uint8_t * qs = b + 4 * chunk;
+            const uint8_t * qh = b + 32 + 2 * chunk;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t qhb = qh[l >> 1];
+                const uint32_t idx = qs[l] | (((uint32_t) qhb << ((l & 1) ? 4 : 8)) & 0x700u);
+                const float delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+                const float dl = l < 2 ? dl1 : dl2;
+                const uint64_t grid = T.iq1s[idx];
                 for (int j = 0; j < 8; ++j) out(8 * l + j, dl * ((float) (int8_t) byte_of(grid, j) + delta));
             }
             break;

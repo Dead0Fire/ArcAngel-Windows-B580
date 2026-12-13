@@ -593,7 +593,18 @@ void k_df_embed(sycl::queue & q, WRef embd, uint32_t type, const float * tok_nor
         const bool mine = l < D / 32;
         if (mine) {
             const int c0 = l * 32;
-            q::decode32(type, row + (size_t) (c0 / bs.elems) * bs.bytes, (c0 % bs.elems) / 32, v);
+            if (type == q::BF16) {
+                const uint16_t * p = (const uint16_t *) row + c0;
+                for (int j = 0; j < 32; ++j) v[j] = sycl::bit_cast<float>((uint32_t) p[j] << 16);
+            } else if (type == q::F16) {
+                const sycl::half * p = (const sycl::half *) row + c0;
+                for (int j = 0; j < 32; ++j) v[j] = (float) p[j];
+            } else if (type == q::F32) {
+                const float * p = (const float *) row + c0;
+                for (int j = 0; j < 32; ++j) v[j] = p[j];
+            } else {
+                q::decode32(type, row + (size_t) (c0 / bs.elems) * bs.bytes, (c0 % bs.elems) / 32, v);
+            }
             if (tok_norm)
                 for (int j = 0; j < 32; ++j) ss += v[j] * v[j];
         }
