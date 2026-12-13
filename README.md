@@ -1,6 +1,6 @@
 # ArcAngel-Windows-B580
 
-Native Windows 11 SYCL / Level-Zero port of [itstxl/arcangel](https://github.com/itstxl/arcangel) for running **Qwen4-35B-A3B** (`UD-Q4_K_XL`, 256K context, 4-bit KV) on a single 12 GB Intel Arc B580 without WSL2 or Docker.
+Native Windows 11 SYCL / Level-Zero port of [itstxl/arcangel](https://github.com/itstxl/arcangel) for running **Qwen4-35B-A3B** (`UD-Q4_K_XL`, up to **512K context via tiered hybrid `HOST_KV`**, 4-bit KV) on a single 12 GB Intel Arc B580 without WSL2 or Docker.
 
 [English](README.md) | [简体中文](README_CN.md)
 
@@ -23,6 +23,7 @@ All runs: `Qwen4-35B-A3B UD-Q4_K_XL`, 256K ctx, 4-bit KV, 65/256 GPU hot-expert 
 ## Main changes from upstream
 
 - **Windows 11 native build**: DXGI LUID free-VRAM query (`src/device.cpp`), Windows `MapViewOfFile`, 16-job parallel `ocloc` AOT build (`~55s` for `bmg_g21` with `-DINK_QWEN4_ONLY=ON`).
+- **Tiered Hybrid `HOST_KV` (512K–1M context + more GPU expert slots)**: with `Q4_HOST_KV=1`, the first 16K KV stays in local VRAM (`Q4_HOST_KV_HOT=16384`, 99 MiB, zero PCIe latency ≤16K) while cold KV grows lazily in **64K (384 MiB) pinned host slabs** (0 GiB pinned at startup so the 11.5 GB N-gram table stays resident, auto-released on `reset()`). Combined with `Q4_KPL_FP16=1` (FP16 pooled indexer keys + oneMKL XMX GEMM) and a 36 MiB VRAM prefill staging buffer with lock-free GPU block compaction, a single 12 GB B580 runs **512K context** with **74–81/256** hot-expert slots (vs 62–63 at 256K VRAM KV): **105.0 tok/s** warm short code (up to **121.0 tok/s**), **876 tok/s** prefill / **91.2 tok/s** sparse decode on 64K needle, and **675 tok/s** prefill / **80.9 tok/s** sparse decode on 128K needle (100% recall).
 - **Watch Your Norms routing**: decode (`topk_body`) and batched prefill (`moe_b`, `route_small`) skip dropped tail experts on both GPU and CPU (`src/qwen4.cpp`).
 - **Windows server & memory fix**: Anthropic `/v1/messages` + OpenAI `/v1/chat/completions` (`windows/arcangel_win_server.py`), 64-bit `EmptyWorkingSet` trim (~16.6 GB free RAM after load), optional no-console WinExe launcher (`windows/ArcAngelDesktop.cs`).
 
@@ -56,8 +57,8 @@ $env:ANTHROPIC_MODEL = "qwen4-35b-a3b"
 claude
 ```
 
-Key env vars: `Q4_TOPK` (`6` or `8`), `Q4_TOPK_CALIB` (`1`), `ARCANGEL_MTP_K` (`3`), `Q4_KV` (`4`), `Q4_CPU_THREADS` (`10`).
-Reproduce PPL/KL and speed numbers: `python bench\bench_watch_your_norms.py --model <gguf> --lib build\inkling.dll`.
+Key env vars: `Q4_HOST_KV` (`1` for 512K tiered host KV), `Q4_HOST_KV_HOT` (default `16384`), `Q4_KPL_FP16` (auto-on with `Q4_HOST_KV`), `Q4_TOPK` (`6` or `8`), `Q4_TOPK_CALIB` (`1`), `ARCANGEL_MTP_K` (`3`), `Q4_KV` (`4`), `Q4_CPU_THREADS` (`10`).
+Reproduce benchmarks: `python bench\bench_watch_your_norms.py --model <gguf> --lib build\inkling.dll` or `python bench\bench_host_kv.py --model <gguf> --n-ctx 524288 --needle-tokens 64000,128000`.
 
 ## License
 

@@ -1783,6 +1783,12 @@ Model::Model(sycl::queue & q, const std::string & path) : q_(q) {
 Model::~Model() {
     q_.wait();
     for (void * p : allocs_) sycl::free(p, q_);
+    g_actq = nullptr;
+    g_q8 = {};
+#ifdef INK_MKL
+    if (g_dqw) { sycl::free(g_dqw, q_); g_dqw = nullptr; g_dqw_n = 0; }
+    if (g_dqx) { sycl::free(g_dqx, q_); g_dqx = nullptr; g_dqx_n = 0; }
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1791,7 +1797,15 @@ Model::~Model() {
 Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bits) : q_(q), m_(m), n_ctx_(n_ctx) {
     kv_bits_ = getenv("Q4_KV") ? atoi(getenv("Q4_KV")) : kv_bits;
     if (kv_bits_ != 16 && kv_bits_ != 8 && kv_bits_ != 4) throw std::runtime_error("qwen4 engine: K/V bits 16, 8 or 4");
+    host_kv_ = getenv("Q4_HOST_KV") && atoi(getenv("Q4_HOST_KV")) != 0;
+    kpl_fp16_ = getenv("Q4_KPL_FP16") ? (atoi(getenv("Q4_KPL_FP16")) != 0) : host_kv_;
     const Hp & h = m.hp;
+    if (host_kv_) {
+        const int def_hot = kv_bits_ == 4 ? 16384 : kv_bits_ == 8 ? 8192 : 4096;
+        int req_hot = getenv("Q4_HOST_KV_HOT") ? atoi(getenv("Q4_HOST_KV_HOT")) : def_hot;
+        req_hot = std::max(0, std::min(req_hot, n_ctx));
+        kv_hot_n_ = (req_hot / h.idx_pool) * h.idx_pool;
+    }
     if (chunk <= 0 && !getenv("Q4_CHUNK")) {
         // prompt chunk: 2048 (~25% faster prompts than 1024) when the hot-expert cache still gets >= 64 slots with its
         // larger scratch (~385 KB a chunk token), else 1024, else 512. Estimated from the free VRAM before the engine's
@@ -1809,8 +1823,10 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         }
         const double fr = (double) describe(q_.get_device()).free_bytes;
         const double margin = (double) ((uint64_t) (getenv("Q4_MARGIN_MB") ? atoi(getenv("Q4_MARGIN_MB")) : 320) << 20);
-        const double kv = (double) nattn * ((double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2 + (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * 4) +
-                          (double) SQ * (n_ctx / h.idx_pool + 1) * 4 + (double) n_ctx * h.n_head * 4;
+        const double kv_vram = host_kv_ ? (double) kv_hot_n_ * h.n_head_kv * kv_rb(kv_bits_) * 2
+                                        : (double) n_ctx * h.n_head_kv * kv_rb(kv_bits_) * 2;
+        const double kpl_vram = (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * (kpl_fp16_ ? 2.0 : 4.0);
+        const double kv = (double) nattn * (kv_vram + kpl_vram) + (double) SQ * (n_ctx / h.idx_pool + 1) * 4;
         const double other = 450.0 * (1 << 20) + 24.0 * maxe;  // snapshots, MTP rows, attention partials, decode staging
         chunk = 512;
         for (int tb : {2048, 1024}) {
@@ -1841,17 +1857,72 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
             ssm_.push_back(dev((size_t) h.ssm_heads * h.ssm_state * h.ssm_state));
             kc_.push_back(nullptr);
             vc_.push_back(nullptr);
+            kc_hot_.push_back(nullptr);
+            vc_hot_.push_back(nullptr);
+            kc_slabs_.emplace_back();
+            vc_slabs_.emplace_back();
         } else {
             conv_.push_back(nullptr);
             ssm_.push_back(nullptr);
             if (h.head_dim != 256) throw std::runtime_error("qwen4 engine: K/V rows of 256");
-            const size_t n = (size_t) n_ctx * h.n_head_kv * kv_rb(kv_bits_);
-            kc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
-            vc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
-            if (!kc_.back() || !vc_.back()) throw std::runtime_error("qwen4 engine: KV allocation failed");
-            allocs_.push_back(kc_.back());
-            allocs_.push_back(vc_.back());
+            kc_slabs_.emplace_back();
+            vc_slabs_.emplace_back();
+            if (host_kv_) {
+                if (kv_hot_n_ > 0) {
+                    const size_t nhot = (size_t) kv_hot_n_ * h.n_head_kv * kv_rb(kv_bits_);
+                    kc_hot_.push_back(sycl::malloc_device<uint8_t>(nhot, q_));
+                    vc_hot_.push_back(sycl::malloc_device<uint8_t>(nhot, q_));
+                    if (!kc_hot_.back() || !vc_hot_.back()) throw std::runtime_error("qwen4 engine: hot VRAM KV allocation failed");
+                    allocs_.push_back(kc_hot_.back());
+                    allocs_.push_back(vc_hot_.back());
+                } else {
+                    kc_hot_.push_back(nullptr);
+                    vc_hot_.push_back(nullptr);
+                }
+                kc_.push_back(nullptr);
+                vc_.push_back(nullptr);
+                const int cold_max = std::max(0, n_ctx - kv_hot_n_);
+                const int max_slabs = (cold_max + KV_SLAB_TOK - 1) / KV_SLAB_TOK;
+                if (max_slabs > KV_MAX_SLABS) throw std::runtime_error("qwen4 engine: n_ctx exceeds HOST_KV slab limit");
+            } else {
+                kc_hot_.push_back(nullptr);
+                vc_hot_.push_back(nullptr);
+                const size_t n = (size_t) n_ctx * h.n_head_kv * kv_rb(kv_bits_);
+                kc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
+                vc_.push_back(sycl::malloc_device<uint8_t>(n, q_));
+                if (!kc_.back() || !vc_.back()) throw std::runtime_error("qwen4 engine: KV allocation failed");
+                allocs_.push_back(kc_.back());
+                allocs_.push_back(vc_.back());
+            }
         }
+    }
+    if (host_kv_ || kpl_fp16_) {
+        int nattn = 0;
+        for (int il = 0; il < h.n_layer + (h.has_mtp ? 1 : 0); ++il) nattn += !h.recurrent[il];
+        const double max_cold_gib = (double) nattn * (double) (host_kv_ ? std::max(0, n_ctx - kv_hot_n_) : n_ctx) * h.n_head_kv * kv_rb(kv_bits_) * 2.0 / 1073741824.0;
+        const double hot_mib = (double) nattn * (double) kv_hot_n_ * h.n_head_kv * kv_rb(kv_bits_) * 2.0 / 1048576.0;
+        const double kpl_mib = (double) nattn * (double) (n_ctx / h.idx_pool + 1) * h.idx_dim * (kpl_fp16_ ? 2.0 : 4.0) / 1048576.0;
+        std::fprintf(stderr, "qwen4: %s (%d-bit, lazy 64K slabs up to %.2f GiB host RAM + hot VRAM %d tok / %.1f MiB), indexer kpl %s (%.1f MiB VRAM)\n",
+                     host_kv_ ? "HOST_KV enabled" : "VRAM KV", kv_bits_, max_cold_gib,
+                     kv_hot_n_, hot_mib, kpl_fp16_ ? "FP16" : "FP32", kpl_mib);
+    }
+    if (host_kv_ && !getenv("Q4_NO_KV_STAGE")) {
+        // 32 queries * 513 blocks * 4 tokens = 65664 tokens (~36 MiB at 4-bit); 16 queries -> 32832 tokens (~34 MiB at 8-bit)
+        kv_stage_g_ = kv_bits_ == 4 ? 32 : 16;
+        kv_stage_cap_ = kv_stage_g_ * (h.idx_top_k / h.idx_pool + 1) * h.idx_pool;
+        const size_t st_bytes = (size_t) kv_stage_cap_ * h.n_head_kv * kv_rb(kv_bits_);
+        const size_t n_blocks = (size_t) (n_ctx / h.idx_pool + 2);
+        kv_stage_k_ = sycl::malloc_device<uint8_t>(st_bytes, q_);
+        kv_stage_v_ = sycl::malloc_device<uint8_t>(st_bytes, q_);
+        kv_bmap_ = sycl::malloc_device<int32_t>(n_blocks, q_);
+        kv_blist_ = sycl::malloc_device<int32_t>((size_t) (kv_stage_cap_ / h.idx_pool + 1), q_);
+        kv_buniq_ = sycl::malloc_device<int32_t>(1, q_);
+        sel_stage_ = sycl::malloc_device<int32_t>((size_t) kv_stage_g_ * SEL_MAX, q_);
+        if (!kv_stage_k_ || !kv_stage_v_ || !kv_bmap_ || !kv_blist_ || !kv_buniq_ || !sel_stage_)
+            throw std::runtime_error("qwen4 engine: HOST_KV prefill staging allocation failed");
+        allocs_.insert(allocs_.end(), {kv_stage_k_, kv_stage_v_, kv_bmap_, kv_blist_, kv_buniq_, sel_stage_});
+        q_.fill(kv_bmap_, 0, n_blocks);
+        q_.fill(kv_buniq_, 0, 1);
     }
     ple_hist_ = dev((size_t) (h.ple_conv - 1) * h.ple_ngram * HD);
     x_ = dev(HD);
@@ -1863,7 +1934,7 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
     t0_ = dev(16384);
     t1_ = dev(16384);
     t2_ = dev(16384);
-    t3_ = dev((size_t) std::max(16384, n_ctx * h.n_head));
+    t3_ = dev(16384);
     out_ = dev(D);
     if (!g_actq) g_actq = dev(16384);
     if (!g_q8.q) {
@@ -1890,10 +1961,26 @@ Engine::Engine(sycl::queue & q, const Model & m, int n_ctx, int chunk, int kv_bi
         if (h.recurrent[il]) {
             kraw_.push_back(nullptr);
             kpl_.push_back(nullptr);
+            kpl16_.push_back(nullptr);
         } else {
             kraw_.push_back(dev((size_t) kring_ * h.idx_dim));
-            kpl_.push_back(dev((size_t) (n_ctx / h.idx_pool + 1) * h.idx_dim));
+            const size_t kpn = (size_t) (n_ctx / h.idx_pool + 1) * h.idx_dim;
+            if (kpl_fp16_) {
+                kpl_.push_back(nullptr);
+                sycl::half * p = sycl::malloc_device<sycl::half>(kpn, q_);
+                if (!p) throw std::runtime_error("qwen4 engine: FP16 kpl allocation failed");
+                allocs_.push_back(p);
+                kpl16_.push_back(p);
+            } else {
+                kpl_.push_back(dev(kpn));
+                kpl16_.push_back(nullptr);
+            }
         }
+    }
+    if (kpl_fp16_) {
+        iq16_ = sycl::malloc_device<sycl::half>((size_t) SQ * h.idx_heads * h.idx_dim, q_);
+        if (!iq16_) throw std::runtime_error("qwen4 engine: iq16 allocation failed");
+        allocs_.push_back(iq16_);
     }
     {
         const size_t TBs = chunk > 0 ? chunk : getenv("Q4_CHUNK") ? std::max(16, atoi(getenv("Q4_CHUNK"))) : 1024;
@@ -2337,7 +2424,52 @@ Engine::~Engine() {
     q_.wait();
     if (cq_) cq_->wait();
     if (cq2_) cq2_->wait();
+    release_kv_slabs();
     for (void * p : allocs_) sycl::free(p, q_);
+    g_actq = nullptr;
+    g_q8 = {};
+#ifdef INK_MKL
+    if (g_dqw) { sycl::free(g_dqw, q_); g_dqw = nullptr; g_dqw_n = 0; }
+    if (g_dqx) { sycl::free(g_dqx, q_); g_dqx = nullptr; g_dqx_n = 0; }
+#endif
+}
+
+void Engine::ensure_kv_slabs(int end_pos) {
+    if (!host_kv_ || end_pos <= kv_hot_n_) return;
+    const int cold_need = end_pos - kv_hot_n_;
+    const int need_slabs = (cold_need + KV_SLAB_TOK - 1) >> KV_SLAB_SHIFT;
+    if (need_slabs <= kv_slabs_alloc_) return;
+    if (need_slabs > KV_MAX_SLABS) throw std::runtime_error("qwen4 engine: HOST_KV slab limit exceeded");
+    const Hp & h = m_.hp;
+    const int nL = h.n_layer + (h.has_mtp ? 1 : 0);
+    const size_t row_bytes = (size_t) h.n_head_kv * kv_rb(kv_bits_);
+    for (int s = kv_slabs_alloc_; s < need_slabs; ++s) {
+        const int rem = std::max(0, (n_ctx_ - kv_hot_n_) - s * KV_SLAB_TOK);
+        const int slab_tok = std::min(KV_SLAB_TOK, rem);
+        const size_t bytes = (size_t) slab_tok * row_bytes;
+        for (int il = 0; il < nL; ++il) {
+            if (h.recurrent[il]) continue;
+            kc_slabs_[il].p[s] = sycl::malloc_host<uint8_t>(bytes, q_);
+            vc_slabs_[il].p[s] = sycl::malloc_host<uint8_t>(bytes, q_);
+            if (!kc_slabs_[il].p[s] || !vc_slabs_[il].p[s])
+                throw std::runtime_error("qwen4 engine: lazy HOST_KV slab allocation failed");
+        }
+    }
+    kv_slabs_alloc_ = need_slabs;
+    fgraphs_.clear();
+}
+
+void Engine::release_kv_slabs() {
+    if (kv_slabs_alloc_ <= 0) return;
+    q_.wait();
+    for (size_t il = 0; il < kc_slabs_.size(); ++il) {
+        for (int s = 0; s < kv_slabs_alloc_; ++s) {
+            if (kc_slabs_[il].p[s]) { sycl::free(kc_slabs_[il].p[s], q_); kc_slabs_[il].p[s] = nullptr; }
+            if (vc_slabs_[il].p[s]) { sycl::free(vc_slabs_[il].p[s], q_); vc_slabs_[il].p[s] = nullptr; }
+        }
+    }
+    kv_slabs_alloc_ = 0;
+    fgraphs_.clear();
 }
 
 void Engine::reset() {
@@ -2350,6 +2482,7 @@ void Engine::reset() {
     q_.fill(ple_hist_, 0.0f, (size_t) (h.ple_conv - 1) * h.ple_ngram * h.hc * h.n_embd);
     if (pending_h_) q_.fill(pending_h_, 0.0f, (size_t) h.hc * h.n_embd);
     q_.wait();
+    if (host_kv_ && kv_slabs_alloc_ > 0 && !getenv("Q4_HOST_KV_KEEP")) release_kv_slabs();
     toks_.clear();
     catch_n_ = 0;
 }
@@ -3806,18 +3939,48 @@ void Engine::deltanet_b(int il, int T, const float * x, float * out) {
 
 // K / V rows of T tokens at pos0 (kf, vf: [T][NKV][256] floats) into the cache, in its format
 void Engine::kv_write(int il, int T, int pos0, const float * kf, const float * vf) {
+    ensure_kv_slabs(pos0 + T);
     const int NKV = m_.hp.n_head_kv, bits = kv_bits_;
     const size_t rb = kv_rb(bits);
-    uint8_t * kc = kc_[il] + (size_t) pos0 * NKV * rb, * vc = vc_[il] + (size_t) pos0 * NKV * rb;
-    q_.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> tmp(256, cgh);
-        cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * 256, 256), [=](sycl::nd_item<1> it) {
-            const size_t r = it.get_group(0);
-            const int l = (int) it.get_local_id(0);
-            kv_put(it, &tmp[0], kf[r * 256 + l], l, kc + r * rb, bits);
-            kv_put(it, &tmp[0], vf[r * 256 + l], l, vc + r * rb, bits);
+    const bool use_slabs = host_kv_ && (pos0 + T > kv_hot_n_);
+    if (use_slabs) {
+        const ColdSlabs kcs = kc_slabs_[il], vcs = vc_slabs_[il];
+        uint8_t * kc_hot = kc_hot_[il], * vc_hot = vc_hot_[il];
+        const int hot_n = kc_hot ? kv_hot_n_ : 0;
+        q_.submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> tmp(256, cgh);
+            cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * 256, 256), [=](sycl::nd_item<1> it) {
+                const size_t r = it.get_group(0);
+                const int l = (int) it.get_local_id(0);
+                const int pos = pos0 + (int) (r / NKV);
+                const int kv = (int) (r % NKV);
+                uint8_t * kd, * vd;
+                if (pos < hot_n) {
+                    kd = kc_hot + ((size_t) pos * NKV + kv) * rb;
+                    vd = vc_hot + ((size_t) pos * NKV + kv) * rb;
+                } else {
+                    const int c = pos - hot_n;
+                    const int s = c >> KV_SLAB_SHIFT, o = c & (KV_SLAB_TOK - 1);
+                    kd = kcs.p[s] + ((size_t) o * NKV + kv) * rb;
+                    vd = vcs.p[s] + ((size_t) o * NKV + kv) * rb;
+                }
+                kv_put(it, &tmp[0], kf[r * 256 + l], l, kd, bits);
+                kv_put(it, &tmp[0], vf[r * 256 + l], l, vd, bits);
+            });
         });
-    });
+    } else {
+        uint8_t * kc = (host_kv_ ? kc_hot_[il] : kc_[il]) + (size_t) pos0 * NKV * rb;
+        uint8_t * vc = (host_kv_ ? vc_hot_[il] : vc_[il]) + (size_t) pos0 * NKV * rb;
+        q_.submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> tmp(256, cgh);
+            cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * 256, 256), [=](sycl::nd_item<1> it) {
+                const size_t r = it.get_group(0);
+                const int l = (int) it.get_local_id(0);
+                kv_put(it, &tmp[0], kf[r * 256 + l], l, kc + r * rb, bits);
+                kv_put(it, &tmp[0], vf[r * 256 + l], l, vc + r * rb, bits);
+            });
+        });
+    }
 }
 
 // causal attention for T queries at pos0.. (q: [T][NH][2 * HDm], the gate in the second half), online softmax: a
@@ -3825,8 +3988,10 @@ void Engine::kv_write(int il, int T, int pos0, const float * kf, const float * v
 void Engine::attend(int il, int T, int pos0, const float * qf, float * att) {
     const Hp & h = m_.hp;
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim;
-    // causal attention, online softmax: a work-group per (token, head), a key per work-item per chunk
-    const uint8_t * Kc = kc_[il], * Vc = vc_[il];
+    const bool use_slabs = host_kv_ && (pos0 + T > kv_hot_n_);
+    const uint8_t * Kc = host_kv_ ? kc_hot_[il] : kc_[il], * Vc = host_kv_ ? vc_hot_[il] : vc_[il];
+    const ColdSlabs kcs = kc_slabs_[il], vcs = vc_slabs_[il];
+    const int hot_n = use_slabs ? kv_hot_n_ : 0;
     const int bits = kv_bits_;
     const size_t rb = kv_rb(bits);
     const int32_t * sel = sel_on_ ? sel_ : nullptr, * seln = sel_n_;
@@ -3848,7 +4013,14 @@ void Engine::attend(int il, int T, int pos0, const float * qf, float * att) {
                 const int k = k0 + l;
                 float sc = -INFINITY;
                 if (k < n) {
-                    const uint8_t * kr = Kc + ((size_t) (sl ? sl[k] : k) * NKV + kvh) * rb;
+                    const int key = sl ? sl[k] : k;
+                    const uint8_t * kr;
+                    if (!use_slabs || key < hot_n) {
+                        kr = Kc + ((size_t) key * NKV + kvh) * rb;
+                    } else {
+                        const int c = key - hot_n;
+                        kr = kcs.p[c >> KV_SLAB_SHIFT] + ((size_t) (c & (KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                    }
                     float d = 0.0f;
                     for (int i = 0; i < HDm; i += 16) {
                         float kv16[16];
@@ -3868,7 +4040,17 @@ void Engine::attend(int il, int T, int pos0, const float * qf, float * att) {
                 const int kn = sycl::min(AW, n - k0);
                 if (l < HDm) {
                     float a = 0.0f;
-                    for (int kk = 0; kk < kn; ++kk) a += ps[kk] * kv_get(Vc + ((size_t) (sl ? sl[k0 + kk] : k0 + kk) * NKV + kvh) * rb, bits, l);
+                    for (int kk = 0; kk < kn; ++kk) {
+                        const int key = sl ? sl[k0 + kk] : k0 + kk;
+                        const uint8_t * vr;
+                        if (!use_slabs || key < hot_n) {
+                            vr = Vc + ((size_t) key * NKV + kvh) * rb;
+                        } else {
+                            const int c = key - hot_n;
+                            vr = vcs.p[c >> KV_SLAB_SHIFT] + ((size_t) (c & (KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                        }
+                        a += ps[kk] * kv_get(vr, bits, l);
+                    }
                     acc = acc * corr + a;
                 }
                 m = mn;
@@ -3881,19 +4063,26 @@ void Engine::attend(int il, int T, int pos0, const float * qf, float * att) {
 
 // decode / verify attention (T <= 16 queries at pos0..): split over key chunks; a work-group = one chunk x one KV head
 // x one query, all of its query heads; partial (max, sum, acc) per chunk, then a combine pass
-void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff) {
+void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff,
+                        const uint8_t * kc_ov, const uint8_t * vc_ov, const int32_t * sel_ov, int sel_toff) {
     const Hp & h = m_.hp;
     const int NH = h.n_head, NKV = h.n_head_kv, HDm = h.head_dim;
     constexpr int G = 8;  // query heads a KV head
     if (NH / NKV != G || HDm != 256) throw std::runtime_error("qwen4: attention shape");
-    const int32_t * sel = sel_on_ ? sel_ + (size_t) toff * SEL_MAX : nullptr, * seln = sel_n_ + toff;
+    const int st_off = sel_toff >= 0 ? sel_toff : toff;
+    const int32_t * sel = sel_on_ ? (sel_ov ? sel_ov + (size_t) st_off * SEL_MAX : sel_ + (size_t) toff * SEL_MAX) : nullptr;
+    const int32_t * seln = sel_n_ + toff;
     const int LM = SEL_MAX;
     const int nmax = sel ? LM : pos0 + T;
     constexpr int MAXC = 64;
     int ck = 256;
     while ((nmax + ck - 1) / ck > MAXC) ck *= 2;
     const int nch = (nmax + ck - 1) / ck;
-    const uint8_t * Kc = kc_[il], * Vc = vc_[il];
+    const bool use_slabs = !kc_ov && host_kv_ && (pos0 + T > kv_hot_n_);
+    const uint8_t * Kc = kc_ov ? kc_ov : (host_kv_ ? kc_hot_[il] : kc_[il]);
+    const uint8_t * Vc = vc_ov ? vc_ov : (host_kv_ ? vc_hot_[il] : vc_[il]);
+    const ColdSlabs kcs = kc_slabs_[il], vcs = vc_slabs_[il];
+    const int hot_n = use_slabs ? kv_hot_n_ : 0;
     const int bits = kv_bits_;
     const size_t rb = kv_rb(bits);
     float * part = att_part_;  // [T][NKV][nch][G][HDm + 2]
@@ -3924,8 +4113,16 @@ void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, 
                 const int kn = sycl::min(256, ke - k0);
                 // scores: a sub-group per key, 16 dims per lane
                 for (int kk = sgid; kk < kn; kk += 16) {
+                    const int key = sl ? sl[k0 + kk] : k0 + kk;
+                    const uint8_t * kr;
+                    if (!use_slabs || key < hot_n) {
+                        kr = Kc + ((size_t) key * NKV + kvh) * rb;
+                    } else {
+                        const int cc = key - hot_n;
+                        kr = kcs.p[cc >> KV_SLAB_SHIFT] + ((size_t) (cc & (KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                    }
                     float kv[16];
-                    kv_get16(Kc + ((size_t) (sl ? sl[k0 + kk] : k0 + kk) * NKV + kvh) * rb, bits, lane * 16, kv);
+                    kv_get16(kr, bits, lane * 16, kv);
                     for (int hq = 0; hq < G; ++hq) {
                         float d = 0.0f;
                         for (int e = 0; e < 16; ++e) d += qs[hq * 256 + lane * 16 + e] * kv[e];
@@ -3953,7 +4150,15 @@ void Engine::attend_dec(int il, int T, int pos0, const float * qf, float * att, 
                 float a[G];
                 for (int hq = 0; hq < G; ++hq) a[hq] = 0.0f;
                 for (int kk = 0; kk < kn; ++kk) {
-                    const float v = kv_get(Vc + ((size_t) (sl ? sl[k0 + kk] : k0 + kk) * NKV + kvh) * rb, bits, l);
+                    const int key = sl ? sl[k0 + kk] : k0 + kk;
+                    const uint8_t * vr;
+                    if (!use_slabs || key < hot_n) {
+                        vr = Vc + ((size_t) key * NKV + kvh) * rb;
+                    } else {
+                        const int cc = key - hot_n;
+                        vr = vcs.p[cc >> KV_SLAB_SHIFT] + ((size_t) (cc & (KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                    }
+                    const float v = kv_get(vr, bits, l);
                     for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * 256 + kk] * v;
                 }
                 for (int hq = 0; hq < G; ++hq) acc[hq] = acc[hq] * corr[hq] + a[hq];
@@ -4111,6 +4316,7 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     const int ID = h.idx_dim, NI = h.idx_heads, P = h.idx_pool, RD = h.rope_dims, topb = h.idx_top_k / P;
     Q8 q8{b_q_, b_qd_, b_qs_};
     float * kr = kraw_[il], * kp = kpl_[il];
+    sycl::half * kp16 = kpl16_[il];
     const int KR = kring_;
     if (update) {
         float * tmp = kr_tmp_;
@@ -4125,22 +4331,46 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
     const int b_lo = pos0 / P, b_hi = (pos0 + T - P) >= 0 ? (pos0 + T - P) / P : -1;
     if (update && b_hi >= b_lo) {
         const float * kn = L.idx_k_norm.f32();
-        q_.parallel_for(sycl::nd_range<1>((size_t) (b_hi - b_lo + 1) * ID, ID), [=](sycl::nd_item<1> it) {
-            const int b = b_lo + (int) it.get_group(0), l = (int) it.get_local_id(0);
-            float v = 0.0f;
-            for (int j = 0; j < P; ++j) v += kr[(size_t) ((b * P + j) % KR) * ID + l];
-            v /= (float) P;
-            const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
-            float * o = kp + (size_t) b * ID;
-            o[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
-            sycl::group_barrier(it.get_group());
-            if (l < RD / 2) {
-                const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) l / (float) RD);
-                const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
-                o[l] = x0 * c - x1 * sn;
-                o[l + RD / 2] = x0 * sn + x1 * c;
-            }
-        });
+        if (kp16) {
+            q_.submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<float, 1> tmp(ID, cgh);
+                cgh.parallel_for(sycl::nd_range<1>((size_t) (b_hi - b_lo + 1) * ID, ID), [=](sycl::nd_item<1> it) {
+                    const int b = b_lo + (int) it.get_group(0), l = (int) it.get_local_id(0);
+                    float v = 0.0f;
+                    for (int j = 0; j < P; ++j) v += kr[(size_t) ((b * P + j) % KR) * ID + l];
+                    v /= (float) P;
+                    const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+                    tmp[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
+                    sycl::group_barrier(it.get_group());
+                    float y = tmp[l];
+                    if (l < RD) {
+                        const float yp = tmp[l < RD / 2 ? l + RD / 2 : l - RD / 2];
+                        const int i = l < RD / 2 ? l : l - RD / 2;
+                        const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) i / (float) RD);
+                        const float c = sycl::cos(th), sn = sycl::sin(th);
+                        y = l < RD / 2 ? y * c - yp * sn : yp * sn + y * c;
+                    }
+                    kp16[(size_t) b * ID + l] = (sycl::half) y;
+                });
+            });
+        } else {
+            q_.parallel_for(sycl::nd_range<1>((size_t) (b_hi - b_lo + 1) * ID, ID), [=](sycl::nd_item<1> it) {
+                const int b = b_lo + (int) it.get_group(0), l = (int) it.get_local_id(0);
+                float v = 0.0f;
+                for (int j = 0; j < P; ++j) v += kr[(size_t) ((b * P + j) % KR) * ID + l];
+                v /= (float) P;
+                const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+                float * o = kp + (size_t) b * ID;
+                o[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
+                sycl::group_barrier(it.get_group());
+                if (l < RD / 2) {
+                    const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) l / (float) RD);
+                    const float c = sycl::cos(th), sn = sycl::sin(th), x0 = o[l], x1 = o[l + RD / 2];
+                    o[l] = x0 * c - x1 * sn;
+                    o[l + RD / 2] = x0 * sn + x1 * c;
+                }
+            });
+        }
     }
     // list mode when the last query sees more complete blocks than the budget
     const int nv_last = (pos0 + T) / P;
@@ -4206,11 +4436,27 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                 allocs_.push_back(ic_);
             }
             float * C = ic_;
+            if (kp16) {
+                sycl::half * qh = iq16_;
+                const float * qsrc = qi + (size_t) g0 * NI * ID;
+                const size_t qn_elems = (size_t) nq * NI * ID;
+                q_.parallel_for(sycl::range<1>(qn_elems / 4), [=](sycl::id<1> i) {
+                    const sycl::float4 v = ((const sycl::float4 *) qsrc)[i];
+                    sycl::vec<sycl::half, 4> hh;
+                    for (int e = 0; e < 4; ++e) hh[e] = (sycl::half) v[e];
+                    ((sycl::vec<sycl::half, 4> *) qh)[i] = hh;
+                });
+            }
             for (int b0 = 0; b0 < nbmax; b0 += BC) {
                 const int nb = std::min(BC, nbmax - b0);
                 using namespace oneapi::mkl;
-                blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) nq * NI, nb, ID, 1.0f,
-                                      qi + (size_t) g0 * NI * ID, ID, kp + (size_t) b0 * ID, ID, 0.0f, C, nb);
+                if (kp16) {
+                    blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) nq * NI, nb, ID, 1.0f,
+                                          iq16_, ID, kp16 + (size_t) b0 * ID, ID, 0.0f, C, nb);
+                } else {
+                    blas::row_major::gemm(q_, transpose::nontrans, transpose::trans, (int64_t) nq * NI, nb, ID, 1.0f,
+                                          qi + (size_t) g0 * NI * ID, ID, kp + (size_t) b0 * ID, ID, 0.0f, C, nb);
+                }
                 q_.parallel_for(sycl::range<2>((size_t) nq, (size_t) nb), [=](sycl::item<2> it) {
                     const int tq = (int) it[0], bl = (int) it[1], b = b0 + bl, t = g0 + tq;
                     const int nv = (pos0 + t + 1) / P;
@@ -4244,8 +4490,16 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
                     for (int b = sgi; b < nbmax; b += nsgt) {
                         float sv = -INFINITY;
                         if (b < nv) {
-                            const sycl::float4 * kv = (const sycl::float4 *) (kp + (size_t) b * ID + 8 * lane);
-                            const sycl::float4 ka = kv[0], kb = kv[1];
+                            sycl::float4 ka, kb;
+                            if (kp16) {
+                                const sycl::vec<sycl::half, 8> kh = *(const sycl::vec<sycl::half, 8> *) (kp16 + (size_t) b * ID + 8 * lane);
+                                ka = sycl::float4{(float) kh[0], (float) kh[1], (float) kh[2], (float) kh[3]};
+                                kb = sycl::float4{(float) kh[4], (float) kh[5], (float) kh[6], (float) kh[7]};
+                            } else {
+                                const sycl::float4 * kv = (const sycl::float4 *) (kp + (size_t) b * ID + 8 * lane);
+                                ka = kv[0];
+                                kb = kv[1];
+                            }
                             sv = 0.0f;
                             for (int hh = 0; hh < 4; ++hh) {
                                 const sycl::float4 pa = qa[hh] * ka, pb = qb[hh] * kb;
@@ -4264,12 +4518,17 @@ void Engine::index_step(int il, int T, int pos0, const float * x, bool update) {
             const int nv = (pos0 + t + 1) / P;
             float s = -INFINITY;
             if (b < nv) {
-                const float * kb = kp + (size_t) b * ID;
                 s = 0.0f;
                 for (int hh = 0; hh < NI; ++hh) {
                     const float * qv = qi + ((size_t) t * NI + hh) * ID;
                     float d = 0.0f;
-                    for (int i = 0; i < ID; ++i) d += qv[i] * kb[i];
+                    if (kp16) {
+                        const sycl::half * kb = kp16 + (size_t) b * ID;
+                        for (int i = 0; i < ID; ++i) d += qv[i] * (float) kb[i];
+                    } else {
+                        const float * kb = kp + (size_t) b * ID;
+                        for (int i = 0; i < ID; ++i) d += qv[i] * kb[i];
+                    }
                     s += sycl::fmax(d, 0.0f);
                 }
                 s *= isq;
@@ -4398,12 +4657,126 @@ void Engine::qsa_b(int il, int T, int pos0, const float * x, float * out) {
     index_step(il, T, pos0, x);
     tm.tick(3);
     float * att = b_d_;
-    if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16) {
+    if (T > 16 && getenv("Q4_XATT") && kv_bits_ == 16 && !host_kv_) {
         attend_xmx(il, T, pos0, qf, att);
     } else if (T <= 16 || !getenv("Q4_OLD_ATT")) {
         const int NH = h.n_head, HDm = h.head_dim;
-        for (int t0 = 0; t0 < T; t0 += 16)
-            attend_dec(il, std::min(16, T - t0), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm, att + (size_t) t0 * NH * HDm, t0);
+        if (host_kv_ && kv_stage_k_ && T > 16 && !(kc_hot_[il] && pos0 + T <= kv_hot_n_)) {
+            const size_t row_bytes = (size_t) NKV * kv_rb(kv_bits_);
+            const size_t row_u4 = row_bytes / 16;
+            const int n_active = pos0 + T;
+            const int hot_n = kc_hot_[il] ? kv_hot_n_ : 0;
+            const ColdSlabs kcs = kc_slabs_[il], vcs = vc_slabs_[il];
+            if (n_active <= kv_stage_cap_) {
+                // Fast path 1 (<=64K at 4-bit): stream active KV [0..pos0+T) to VRAM once via compute queue (bypasses copy engine)
+                const size_t total_u4 = (size_t) n_active * row_u4;
+                const sycl::uint4 * khs = (const sycl::uint4 *) kc_hot_[il], * vhs = (const sycl::uint4 *) vc_hot_[il];
+                sycl::uint4 * kd = (sycl::uint4 *) kv_stage_k_, * vd = (sycl::uint4 *) kv_stage_v_;
+                q_.parallel_for(sycl::range<1>(total_u4), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const int tok = (int) (i / row_u4);
+                    const size_t off = i % row_u4;
+                    if (tok < hot_n) {
+                        kd[i] = khs[i];
+                        vd[i] = vhs[i];
+                    } else {
+                        const int c = tok - hot_n;
+                        const int sl = c >> KV_SLAB_SHIFT, lo = c & (KV_SLAB_TOK - 1);
+                        kd[i] = ((const sycl::uint4 *) kcs.p[sl])[(size_t) lo * row_u4 + off];
+                        vd[i] = ((const sycl::uint4 *) vcs.p[sl])[(size_t) lo * row_u4 + off];
+                    }
+                });
+                for (int t0 = 0; t0 < T; t0 += 16)
+                    attend_dec(il, std::min(16, T - t0), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm,
+                               att + (size_t) t0 * NH * HDm, t0, kv_stage_k_, kv_stage_v_);
+            } else if (sel_on_) {
+                // Fast path 2 (>64K..1M): lock-free GPU block-compaction gather per kv_stage_g_ queries (zero host sync)
+                const int P = h.idx_pool;
+                const int max_blks = kv_stage_cap_ / P;
+                const size_t blk_u4 = ((size_t) P * row_bytes) / 16;
+                const uint8_t * khs = kc_hot_[il], * vhs = vc_hot_[il];
+                uint8_t * kd = kv_stage_k_, * vd = kv_stage_v_;
+                int32_t * bmap = kv_bmap_, * blist = kv_blist_, * buniq = kv_buniq_, * sdst = sel_stage_;
+                const int32_t * ssrc = sel_, * seln = sel_n_;
+                const int n_ctx_lim = n_ctx_;
+                for (int g0 = 0; g0 < T; g0 += kv_stage_g_) {
+                    const int ng = std::min(kv_stage_g_, T - g0);
+                    // 1. Discover unique 4-token blocks referenced by queries [g0, g0 + ng)
+                    q_.parallel_for(sycl::nd_range<1>((size_t) ng * 256, 256), [=](sycl::nd_item<1> it) {
+                        const int gt = (int) it.get_group(0), lid = (int) it.get_local_id(0);
+                        const int t = g0 + gt;
+                        const int n = seln[t];
+                        const int32_t * sl = ssrc + (size_t) t * SEL_MAX;
+                        for (int k = lid * P; k < n; k += 256 * P) {
+                            const int b = sl[k] / P;
+                            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> bm(bmap[b]);
+                            if (bm.exchange(-1) == 0) {
+                                sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> u(buniq[0]);
+                                const int s = u.fetch_add(1);
+                                blist[s] = b;
+                            }
+                        }
+                    });
+                    // 2. Write compacted slot index (s + 1) into bmap[b] and gather unique blocks (hot VRAM or lazy host slabs -> VRAM)
+                    q_.parallel_for(sycl::nd_range<1>((size_t) max_blks * 128, 128), [=](sycl::nd_item<1> it) {
+                        const int s = (int) it.get_group(0), lid = (int) it.get_local_id(0);
+                        if (s >= buniq[0]) return;
+                        const int b = blist[s];
+                        if (lid == 0) bmap[b] = s + 1;
+                        const int tok0 = b * P;
+                        const int ntok = sycl::min(P, n_ctx_lim - tok0);
+                        const size_t n_u4 = ((size_t) ntok * row_bytes) / 16;
+                        const sycl::uint4 * kb, * vb;
+                        if (tok0 < hot_n) {
+                            kb = (const sycl::uint4 *) (khs + (size_t) tok0 * row_bytes);
+                            vb = (const sycl::uint4 *) (vhs + (size_t) tok0 * row_bytes);
+                        } else {
+                            const int c = tok0 - hot_n;
+                            const int sl = c >> KV_SLAB_SHIFT, lo = c & (KV_SLAB_TOK - 1);
+                            kb = (const sycl::uint4 *) (kcs.p[sl] + (size_t) lo * row_bytes);
+                            vb = (const sycl::uint4 *) (vcs.p[sl] + (size_t) lo * row_bytes);
+                        }
+                        sycl::uint4 * kbo = (sycl::uint4 *) (kd + (size_t) s * blk_u4 * 16);
+                        sycl::uint4 * vbo = (sycl::uint4 *) (vd + (size_t) s * blk_u4 * 16);
+                        for (size_t i = (size_t) lid; i < n_u4; i += 128) {
+                            kbo[i] = kb[i];
+                            vbo[i] = vb[i];
+                        }
+                    });
+                    // 3. Remap sel_[g0..g0+ng) into compacted sel_stage_[0..ng)
+                    q_.parallel_for(sycl::nd_range<1>((size_t) ng * 256, 256), [=](sycl::nd_item<1> it) {
+                        const int gt = (int) it.get_group(0), lid = (int) it.get_local_id(0);
+                        const int t = g0 + gt;
+                        const int n = seln[t];
+                        const int32_t * sl = ssrc + (size_t) t * SEL_MAX;
+                        int32_t * out_sl = sdst + (size_t) gt * SEL_MAX;
+                        for (int k = lid; k < n; k += 256) {
+                            const int key = sl[k];
+                            const int s = bmap[key / P] - 1;
+                            out_sl[k] = s * P + (key % P);
+                        }
+                    });
+                    // 4. Clear bmap entries for next sub-batch, then reset buniq
+                    q_.parallel_for(sycl::range<1>((size_t) max_blks), [=](sycl::id<1> idx) {
+                        const int s = (int) idx[0];
+                        if (s < buniq[0]) bmap[blist[s]] = 0;
+                    });
+                    q_.fill(buniq, 0, 1);
+                    // 5. Run attend_dec on VRAM-staged KV in chunks of 16 queries
+                    for (int sub = 0; sub < ng; sub += 16) {
+                        const int t0 = g0 + sub;
+                        attend_dec(il, std::min(16, ng - sub), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm,
+                                   att + (size_t) t0 * NH * HDm, t0, kv_stage_k_, kv_stage_v_, sel_stage_, sub);
+                    }
+                }
+            } else {
+                for (int t0 = 0; t0 < T; t0 += 16)
+                    attend_dec(il, std::min(16, T - t0), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm, att + (size_t) t0 * NH * HDm, t0);
+            }
+        } else {
+            for (int t0 = 0; t0 < T; t0 += 16)
+                attend_dec(il, std::min(16, T - t0), pos0 + t0, qf + (size_t) t0 * NH * 2 * HDm, att + (size_t) t0 * NH * HDm, t0);
+        }
     } else {
         attend(il, T, pos0, qf, att);
     }
@@ -5731,6 +6104,8 @@ namespace {
 // per (token, head): q heads (16, in place in qf, stride 512) and k heads (2) RMSNorm * w + NeoX RoPE on the first rd
 // dims at pos + t; k, v into the f16 cache; one more work-group a token copies the raw indexer key into its ring.
 // Every work-item reads its value and its rope partner's before the group reduction, writes after it.
+// per (token, head): q heads (16, in place in qf, stride 512) and k heads (2) RMSNorm * w + NeoX RoPE on the first rd
+// dims at pos + t; k, v into the cache; one more work-group a token copies the raw indexer key into its ring.
 void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float * kf, const float * vf, const float * qn, const float * kn,
              uint8_t * kc, uint8_t * vc, int bits, const float * kraw_new, float * kring, int kring_n, float base, int rd, float eps) {
     constexpr int NH = 16, NKV = 2, HD = 256, ID = 128;
@@ -5770,6 +6145,56 @@ void k_qrope(sycl::queue & q, int T, const int * posd, float * qf, const float *
     });
 }
 
+void k_qrope_slabs(sycl::queue & q, int T, const int * posd, float * qf, const float * kf, const float * vf, const float * qn, const float * kn,
+                   uint8_t * kc_hot, uint8_t * vc_hot, int hot_n, const Engine::ColdSlabs & kcs, const Engine::ColdSlabs & vcs, int bits,
+                   const float * kraw_new, float * kring, int kring_n, float base, int rd, float eps) {
+    constexpr int NH = 16, NKV = 2, HD = 256, ID = 128;
+    const size_t rb = kv_rb(bits);
+    q.submit([&](sycl::handler & cgh) {
+    sycl::local_accessor<float, 1> tmp(HD, cgh);
+    cgh.parallel_for(sycl::nd_range<1>((size_t) T * (NH + NKV + 1) * HD, HD), [=](sycl::nd_item<1> it) {
+        const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0), t = gi / (NH + NKV + 1), hh = gi % (NH + NKV + 1);
+        const int pos = posd[0] + t;
+        if (hh == NH + NKV) {
+            if (l < ID) kring[(size_t) (pos % kring_n) * ID + l] = kraw_new[(size_t) t * ID + l];
+            return;
+        }
+        const bool isq = hh < NH;
+        const float * src = isq ? qf + (size_t) t * NH * 512 + (size_t) hh * 512 : kf + (size_t) t * NKV * HD + (size_t) (hh - NH) * HD;
+        const float * w = isq ? qn : kn;
+        const int pl = l < rd ? (l < rd / 2 ? l + rd / 2 : l - rd / 2) : l;
+        const float a = src[l], ap = src[pl];
+        const float ss = sycl::reduce_over_group(it.get_group(), a * a, sycl::plus<float>());
+        const float inv = 1.0f / sycl::sqrt(ss / (float) HD + eps);
+        float y = a * inv * w[l];
+        if (l < rd) {
+            const float yp = ap * inv * w[pl];
+            const int i = l < rd / 2 ? l : l - rd / 2;
+            const float th = (float) pos * sycl::pow(base, -2.0f * (float) i / (float) rd);
+            const float c = sycl::cos(th), sn = sycl::sin(th);
+            y = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
+        }
+        if (isq) {
+            qf[(size_t) t * NH * 512 + (size_t) hh * 512 + l] = y;
+        } else {
+            const int kv = hh - NH;
+            uint8_t * kd, * vd;
+            if (pos < hot_n) {
+                kd = kc_hot + ((size_t) pos * NKV + kv) * rb;
+                vd = vc_hot + ((size_t) pos * NKV + kv) * rb;
+            } else {
+                const int cc = pos - hot_n;
+                const int s = cc >> Engine::KV_SLAB_SHIFT, o = cc & (Engine::KV_SLAB_TOK - 1);
+                kd = kcs.p[s] + ((size_t) o * NKV + kv) * rb;
+                vd = vcs.p[s] + ((size_t) o * NKV + kv) * rb;
+            }
+            kv_put(it, &tmp[0], y, l, kd, bits);
+            kv_put(it, &tmp[0], vf[(size_t) t * NKV * HD + (size_t) kv * HD + l], l, vd, bits);
+        }
+    });
+    });
+}
+
 // pooled indexer key of each block a token completes (pos + t = 4b + 3)
 void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int kring_n, const float * kn, float * kpl, float base, int rd,
             float eps) {
@@ -5794,6 +6219,34 @@ void k_pool(sycl::queue & q, int T, const int * posd, const float * kring, int k
             const float c = sycl::cos(th), sn = sycl::sin(th);
             o[l] = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
         }
+    });
+}
+
+void k_pool16(sycl::queue & q, int T, const int * posd, const float * kring, int kring_n, const float * kn, sycl::half * kpl, float base, int rd,
+              float eps) {
+    constexpr int ID = 128, P = 4;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> tmp(ID, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) T * ID, ID), [=](sycl::nd_item<1> it) {
+            const int t = (int) it.get_group(0), l = (int) it.get_local_id(0), p = posd[0] + t;
+            if (p % P != P - 1) return;  // uniform over the work-group
+            const int b = p / P;
+            float v = 0.0f;
+            for (int j = 0; j < P; ++j) v += kring[(size_t) ((b * P + j) % kring_n) * ID + l];
+            v /= (float) P;
+            const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+            tmp[l] = v / sycl::sqrt(ss / (float) ID + eps) * kn[l];
+            sycl::group_barrier(it.get_group());
+            float y = tmp[l];
+            if (l < rd) {
+                const float yp = tmp[l < rd / 2 ? l + rd / 2 : l - rd / 2];
+                const int i = l < rd / 2 ? l : l - rd / 2;
+                const float th = (float) (b * P) * sycl::pow(base, -2.0f * (float) i / (float) rd);
+                const float c = sycl::cos(th), sn = sycl::sin(th);
+                y = l < rd / 2 ? y * c - yp * sn : yp * sn + y * c;
+            }
+            kpl[(size_t) b * ID + l] = (sycl::half) y;
+        });
     });
 }
 
@@ -5885,6 +6338,110 @@ void k_fattn2(sycl::queue & q, int T, const int * posd, const float * qf, const 
                 for (int kk = 0; kk < kn; ++kk) {
                     const int key = sl ? sl[k0 + kk] : k0 + kk;
                     const float v = kv_get(Vc + ((size_t) key * NKV + kvh) * rb, bits, l);
+#pragma unroll
+                    for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * 256 + kk] * v;
+                }
+#pragma unroll
+                for (int hq = 0; hq < G; ++hq) acc[hq] = acc[hq] * hc[hq] + a[hq];
+                sycl::group_barrier(it.get_group());
+            }
+#pragma unroll
+            for (int hq = 0; hq < G; ++hq) {
+                pp[hq * 258 + l] = acc[hq];
+                if (l == 0) {
+                    pp[hq * 258 + 256] = hm[hq];
+                    pp[hq * 258 + 257] = hl[hq];
+                }
+            }
+        });
+    });
+}
+
+void k_fattn2_slabs(sycl::queue & q, int T, const int * posd, const float * qf, const uint8_t * Kc_hot, const uint8_t * Vc_hot, int hot_n,
+                    const Engine::ColdSlabs & kcs, const Engine::ColdSlabs & vcs, int bits, const int32_t * sel, const int32_t * seln, int LM,
+                    float * part) {
+    constexpr int NKV = 2, G = 8, NH = 16;
+    const size_t rb = kv_rb(bits);
+    const float scale = 1.0f / 16.0f;
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> qs(G * 256, cgh), ps(G * 256, cgh), hm(G, cgh), hl(G, cgh), hc(G, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) T * NKV * FMAXC * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int gi = (int) it.get_group(0), l = (int) it.get_local_id(0);
+            const int c = gi % FMAXC, kvh = (gi / FMAXC) % NKV, t = gi / (FMAXC * NKV);
+            const int pos0 = posd[0];
+            const int nmax = sel ? LM : pos0 + T;
+            const int ck = fck(nmax);
+            const int n = sel ? seln[t] : pos0 + t + 1;
+            const int kb = c * ck, ke = sycl::min(n, kb + ck);
+            if (kb >= ke) return;
+            const int32_t * sl = sel ? sel + (size_t) t * LM : nullptr;
+            float * pp = part + ((((size_t) t * NKV + kvh) * FMAXC + c) * G) * 258;
+            for (int i = l; i < G * 256; i += 256) qs[i] = qf[(size_t) t * NH * 512 + (size_t) (kvh * G + i / 256) * 512 + i % 256] * scale;
+            if (l < G) {
+                hm[l] = -INFINITY;
+                hl[l] = 0.0f;
+            }
+            sycl::group_barrier(it.get_group());
+            const int lane = (int) sg.get_local_id()[0], sgid = (int) sg.get_group_id()[0];
+            float acc[G];
+#pragma unroll
+            for (int hq = 0; hq < G; ++hq) acc[hq] = 0.0f;
+            for (int k0 = kb; k0 < ke; k0 += 256) {
+                const int kn = sycl::min(256, ke - k0);
+                for (int kk = sgid; kk < kn; kk += 16) {
+                    const int key = sl ? sl[k0 + kk] : k0 + kk;
+                    const uint8_t * kr;
+                    if (key < hot_n) {
+                        kr = Kc_hot + ((size_t) key * NKV + kvh) * rb;
+                    } else {
+                        const int cc = key - hot_n;
+                        kr = kcs.p[cc >> Engine::KV_SLAB_SHIFT] + ((size_t) (cc & (Engine::KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                    }
+                    float kv[16];
+                    kv_get16(kr, bits, lane * 16, kv);
+#pragma unroll
+                    for (int hq = 0; hq < G; ++hq) {
+                        float d = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < 16; ++e) d += qs[hq * 256 + lane * 16 + e] * kv[e];
+                        d = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                        if (lane == 0) ps[hq * 256 + kk] = d;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (sgid < G) {
+                    const int hq = sgid;
+                    float cm = -INFINITY;
+                    for (int kk = lane; kk < kn; kk += 16) cm = sycl::fmax(cm, ps[hq * 256 + kk]);
+                    cm = sycl::reduce_over_group(sg, cm, sycl::maximum<float>());
+                    const float mo = hm[hq], mn = sycl::fmax(mo, cm);
+                    float su = 0.0f;
+                    for (int kk = lane; kk < kn; kk += 16) {
+                        const float pv = sycl::exp(ps[hq * 256 + kk] - mn);
+                        ps[hq * 256 + kk] = pv;
+                        su += pv;
+                    }
+                    su = sycl::reduce_over_group(sg, su, sycl::plus<float>());
+                    if (lane == 0) {
+                        const float cr = sycl::exp(mo - mn);
+                        hc[hq] = cr;
+                        hl[hq] = hl[hq] * cr + su;
+                        hm[hq] = mn;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                float a[G] = {};
+                for (int kk = 0; kk < kn; ++kk) {
+                    const int key = sl ? sl[k0 + kk] : k0 + kk;
+                    const uint8_t * vr;
+                    if (key < hot_n) {
+                        vr = Vc_hot + ((size_t) key * NKV + kvh) * rb;
+                    } else {
+                        const int cc = key - hot_n;
+                        vr = vcs.p[cc >> Engine::KV_SLAB_SHIFT] + ((size_t) (cc & (Engine::KV_SLAB_TOK - 1)) * NKV + kvh) * rb;
+                    }
+                    const float v = kv_get(vr, bits, l);
 #pragma unroll
                     for (int hq = 0; hq < G; ++hq) a[hq] += ps[hq * 256 + kk] * v;
                 }
@@ -7545,6 +8102,7 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
     const Hp & h = m_.hp;
     if (T > FT) throw std::runtime_error("qwen4 fused: batch too large");
     // tokens, position; the n-gram rows (host, from the mapped table)
+    if (host_kv_) ensure_kv_slabs(pos0 + T);
     for (int t = 0; t < T; ++t) f_tok_host_[t] = toks_[(size_t) pos0 + t];
     f_pos_host_[0] = pos0;
     const int topb = h.idx_top_k / h.idx_pool;
@@ -7570,7 +8128,8 @@ void Engine::fforward(int T, int pos0, bool copy_logits) {
         }
     } else {
         fple_rows(pos0, T);
-        const int key = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0);
+        const bool hot_only = kv_hot_n_ > 0 && (pos0 + T <= kv_hot_n_);
+        const int key = T | (save_on_ ? 8 : 0) | (sel ? 16 : 0) | (copy_logits ? 32 : 0) | (hot_only ? 64 : 0);
         auto & G = fgraphs_[key];
         if (!G) {
             q_.wait();
@@ -7863,7 +8422,8 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
     static const bool kprof = getenv("Q4_KPROF") != nullptr;
     std::vector<std::pair<const char *, sycl::event>> marks;
     auto MK = [&](const char * lab) {
-        if (kprof) marks.emplace_back(lab, q_.ext_oneapi_submit_barrier());
+        // A barrier event may lack profiling timestamps on the Level Zero backend.
+        if (kprof) marks.emplace_back(lab, q_.single_task([] {}));
     };
     // Q4_FDUMP=pos: token 0's intermediate buffers of the pass at that position, to /tmp-free files q4dump_T<T>.bin
     static const int dpos = getenv("Q4_FDUMP") ? atoi(getenv("Q4_FDUMP")) : -1;
@@ -8017,10 +8577,20 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             sk.add(L.idx_k, f_kr_, h.idx_dim);
             fmvf(q_, L.idx_k.ktype, sk, D, T, f_mixed_, D);
             MK("qsa idxk");
-            k_qrope(q_, T, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(), kc_[il], vc_[il], kv_bits_, f_kr_, kraw_[il], kring_,
-                    h.rope_base, h.rope_dims, eps);
+            const bool use_slabs = host_kv_ && (pos0 + T > kv_hot_n_);
+            if (use_slabs) {
+                k_qrope_slabs(q_, T, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(),
+                              kc_hot_[il], vc_hot_[il], kv_hot_n_, kc_slabs_[il], vc_slabs_[il], kv_bits_,
+                              f_kr_, kraw_[il], kring_, h.rope_base, h.rope_dims, eps);
+            } else {
+                uint8_t * kc_w = host_kv_ ? kc_hot_[il] : kc_[il];
+                uint8_t * vc_w = host_kv_ ? vc_hot_[il] : vc_[il];
+                k_qrope(q_, T, f_pos_, f_qf_, f_kf_, f_vf_, L.q_norm.f32(), L.k_norm.f32(), kc_w, vc_w, kv_bits_, f_kr_, kraw_[il], kring_,
+                        h.rope_base, h.rope_dims, eps);
+            }
             MK("qsa rope");
-            k_pool(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, eps);
+            if (kpl16_[il]) k_pool16(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl16_[il], h.rope_base, h.rope_dims, eps);
+            else k_pool(q_, T, f_pos_, kraw_[il], kring_, L.idx_k_norm.f32(), kpl_[il], h.rope_base, h.rope_dims, eps);
             MK("qsa pool");
             // the selection (list mode) once past top_k / pool blocks: host-driven, outside a recorded graph
             if (!rec) index_step(il, T, pos0, f_mixed_, false);
@@ -8028,9 +8598,16 @@ void Engine::fbody(int T, int pos0, bool copy_logits, bool sel, FGraph * rec) {
             MK("qsa index");
             const int32_t * sl = sel ? sel_ : nullptr;
             static const bool oldatt = getenv("Q4_OLD_FATTN") != nullptr;
-            if (oldatt && kv_bits_ == 16)
-                k_fattn(q_, T, f_pos_, f_qf_, (const sycl::half *) kc_[il], (const sycl::half *) vc_[il], sl, sel_n_, SEL_MAX, att_part_);
-            else k_fattn2(q_, T, f_pos_, f_qf_, kc_[il], vc_[il], kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            if (use_slabs) {
+                k_fattn2_slabs(q_, T, f_pos_, f_qf_, kc_hot_[il], vc_hot_[il], kv_hot_n_, kc_slabs_[il], vc_slabs_[il],
+                               kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            } else {
+                const uint8_t * kc_w = host_kv_ ? kc_hot_[il] : kc_[il];
+                const uint8_t * vc_w = host_kv_ ? vc_hot_[il] : vc_[il];
+                if (oldatt && kv_bits_ == 16)
+                    k_fattn(q_, T, f_pos_, f_qf_, (const sycl::half *) kc_w, (const sycl::half *) vc_w, sl, sel_n_, SEL_MAX, att_part_);
+                else k_fattn2(q_, T, f_pos_, f_qf_, kc_w, vc_w, kv_bits_, sl, sel_n_, SEL_MAX, att_part_);
+            }
             MK("qsa attn");
             k_fattcomb(q_, T, f_pos_, f_qf_, sl, sel_n_, SEL_MAX, att_part_, xq, xd, xs);
             MK("qsa comb");

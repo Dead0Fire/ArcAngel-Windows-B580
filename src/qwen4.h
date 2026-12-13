@@ -147,6 +147,13 @@ public:
     const float * tap_feats() const { return tap_feats_; }
     int tap_cap() const { return tap_cap_; }
 
+    static constexpr int KV_SLAB_SHIFT = 16;  // 65,536 tokens per lazy host-KV slab (~384 MiB across 11 layers at 4-bit)
+    static constexpr int KV_SLAB_TOK = 1 << KV_SLAB_SHIFT;
+    static constexpr int KV_MAX_SLABS = 16;   // up to 16K hot + 16 * 64K = 1,064,960 tokens (>1M)
+    struct ColdSlabs {
+        uint8_t * p[KV_MAX_SLABS] = {};
+    };
+
 private:
     void emit(const std::string & name, int il, const float * p, int64_t n);
     void hc_mix(const float * res, const Wt & norm, const Wt & down, const Wt & up, float * mixed, float * inject, int il, const char * tag);
@@ -164,7 +171,9 @@ private:
     void qsa_b(int il, int T, int pos0, const float * x, float * out);
     void moe_b(int il, int T, const float * x, float * out);
     void attend(int il, int T, int pos0, const float * qf, float * att);
-    void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0);
+    void attend_dec(int il, int T, int pos0, const float * qf, float * att, int toff = 0,
+                    const uint8_t * kc_ov = nullptr, const uint8_t * vc_ov = nullptr,
+                    const int32_t * sel_ov = nullptr, int sel_toff = -1);
     void attend_xmx(int il, int T, int pos0, const float * qf, float * att);
     float * att_part_ = nullptr;
     // QSA indexer: raw keys [n_ctx][idx_dim] and pooled block keys [n_ctx / pool][idx_dim] per attention layer; the
@@ -173,6 +182,8 @@ private:
     static constexpr int SEL_MAX = 2052;  // top_k + pool - 1, rounded
     static constexpr int SQ = 64;         // queries a scoring pass
     std::vector<float *> kraw_, kpl_;  // kraw_: a ring of kring_ positions
+    std::vector<sycl::half *> kpl16_;  // optional FP16 pooled indexer keys (Q4_KPL_FP16; default on with Q4_HOST_KV)
+    sycl::half * iq16_ = nullptr;      // FP16 query staging for MKL XMX indexer GEMM
     int kring_ = 0;
     float * kr_tmp_ = nullptr;
     float * iq_ = nullptr, * isc_ = nullptr, * ic_ = nullptr;  // ic_: the indexer's head products (long prompts)
@@ -254,8 +265,20 @@ private:
     float * res_ = nullptr;      // [hc][n_embd]
     std::vector<float *> conv_;   // DeltaNet conv history [3][8192] per linear layer
     std::vector<float *> ssm_;    // DeltaNet state [32][128][128] per linear layer
-    std::vector<uint8_t *> kc_, vc_;  // QSA K / V rows [n_ctx][2] per attention layer (kv_rb(kv_bits_) bytes a row)
+    std::vector<uint8_t *> kc_, vc_;  // VRAM KV [n_ctx][2] when !host_kv_
+    std::vector<uint8_t *> kc_hot_, vc_hot_;  // tiered HOST_KV: prefix [0..kv_hot_n_) in local VRAM (0 PCIe latency <= 16K!)
+    std::vector<ColdSlabs> kc_slabs_, vc_slabs_;  // tiered HOST_KV: lazy 64K pinned host slabs for [kv_hot_n_..n_ctx)
+    int kv_slabs_alloc_ = 0;  // number of cold slabs currently allocated across all QSA layers
+    void ensure_kv_slabs(int end_pos);
+    void release_kv_slabs();
     int kv_bits_ = 16;
+    int kv_hot_n_ = 0;       // Q4_HOST_KV_HOT: VRAM hot-prefix window (multiple of idx_pool; default 16384 at 4-bit)
+    bool host_kv_ = false;   // Q4_HOST_KV: allocate QSA K/V in lazy pinned host RAM slabs (0 GiB pinned at startup!)
+    bool kpl_fp16_ = false;  // Q4_KPL_FP16: store pooled indexer keys in FP16 (halves indexer VRAM, uses XMX GEMM)
+    // HOST_KV prefill staging (one ~36 MiB VRAM buffer reused across QSA layers): eliminates repeated PCIe reads in attend_dec
+    uint8_t * kv_stage_k_ = nullptr, * kv_stage_v_ = nullptr;
+    int32_t * kv_bmap_ = nullptr, * kv_blist_ = nullptr, * kv_buniq_ = nullptr, * sel_stage_ = nullptr;
+    int kv_stage_cap_ = 0, kv_stage_g_ = 0;
     void kv_write(int il, int T, int pos0, const float * kf, const float * vf);
     float * ple_hist_ = nullptr;  // PLE conv history [9][8192]
     // scratch

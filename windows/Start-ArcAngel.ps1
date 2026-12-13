@@ -31,6 +31,21 @@ $env:ZES_ENABLE_SYSMAN = '1'
 $env:UR_L0_DISABLE_USM_ALLOCATOR = '1'
 $env:SYCL_PI_LEVEL_ZERO_DISABLE_USM_ALLOCATOR = '1'
 $env:Q4_KV = [string]$cfg.kv_bits
+if ($null -ne $cfg.host_kv -and [bool]$cfg.host_kv) {
+    $env:Q4_HOST_KV = '1'
+} else {
+    Remove-Item Env:Q4_HOST_KV -ErrorAction SilentlyContinue
+}
+if ($null -ne $cfg.host_kv_hot) {
+    $env:Q4_HOST_KV_HOT = [string]$cfg.host_kv_hot
+} else {
+    Remove-Item Env:Q4_HOST_KV_HOT -ErrorAction SilentlyContinue
+}
+if ($null -ne $cfg.kpl_fp16) {
+    $env:Q4_KPL_FP16 = if ([bool]$cfg.kpl_fp16) { '1' } else { '0' }
+} else {
+    Remove-Item Env:Q4_KPL_FP16 -ErrorAction SilentlyContinue
+}
 $env:Q4_CHUNK = [string]$cfg.chunk
 $env:Q4_CTX = [string]$cfg.n_ctx
 $env:Q4_CPU_THREADS = [string]$cfg.cpu_threads

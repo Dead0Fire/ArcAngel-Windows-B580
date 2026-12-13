@@ -1,6 +1,6 @@
 # ArcAngel-Windows-B580
 
-基于 [itstxl/arcangel](https://github.com/itstxl/arcangel) 的 Windows 11 原生 SYCL / Level-Zero 移植版，在单张 12 GB Intel Arc B580 上直接运行 **Qwen4-35B-A3B**（`UD-Q4_K_XL`、256K 上下文、4-bit KV），无需 WSL2 或 Docker。
+基于 [itstxl/arcangel](https://github.com/itstxl/arcangel) 的 Windows 11 原生 SYCL / Level-Zero 移植版，在单张 12 GB Intel Arc B580 上直接运行 **Qwen4-35B-A3B**（`UD-Q4_K_XL`、支持 **512K 上下文两级混合 `HOST_KV`**、4-bit KV），无需 WSL2 或 Docker。
 
 [English](README.md) | [简体中文](README_CN.md)
 
@@ -23,6 +23,7 @@
 ## 主要改动
 
 - **Windows 11 原生构建**：DXGI LUID 显存查询（`src/device.cpp`）、Windows `MapViewOfFile`、16 路并行 `ocloc` AOT 编译（`-DINK_QWEN4_ONLY=ON`，`bmg_g21` 约 55 秒）。
+- **两级混合 `HOST_KV`（512K–1M 上下文 + 更多显存专家槽）**：开启 `Q4_HOST_KV=1` 后，前 16K KV 留在本地显存（`Q4_HOST_KV_HOT=16384`，99 MiB，≤16K 零 PCIe 延迟），超出 16K 按 **64K / 384 MiB** 懒分配锁页主机内存分片（启动零锁页，不挤占 11.5 GB N-gram 词表，`reset()` 自动释放）；配合 `Q4_KPL_FP16=1`（FP16 稀疏索引 + oneMKL XMX GEMM）与 36 MiB 显存预填充暂存/无锁 GPU 块聚拢，在单张 12 GB B580 上将上下文拉到 **512K** 同时热点专家槽从 62–63 槽提升至 **74–81 槽**（热缓存短代码 **105.0 tok/s**、单题 **121.0 tok/s**，64K 大海捞针预填充 **876 tok/s** / 解码 **91.2 tok/s**，128K 大海捞针预填充 **675 tok/s** / 解码 **80.9 tok/s**，均 100% 精准命中）。
 - **Watch Your Norms 专家裁剪**：解码（`topk_body`）与预填充（`moe_b`、`route_small`）同步跳过尾部专家，减少 GPU/CPU 计算与热点缓存冲刷（`src/qwen4.cpp`）。
 - **Windows 服务端与内存回收**：Anthropic `/v1/messages` + OpenAI `/v1/chat/completions`（`windows/arcangel_win_server.py`）、64 位 `EmptyWorkingSet` 回收（加载后剩 ~16.6 GB 内存）、可选无黑框 WinExe 启动器（`windows/ArcAngelDesktop.cs`）。
 
@@ -56,8 +57,8 @@ $env:ANTHROPIC_MODEL = "qwen4-35b-a3b"
 claude
 ```
 
-常用环境变量：`Q4_TOPK`（`6`/`8`）、`Q4_TOPK_CALIB`（`1`）、`ARCANGEL_MTP_K`（`3`）、`Q4_KV`（`4`）、`Q4_CPU_THREADS`（`10`）。
-复现质量与速度基准：`python bench\bench_watch_your_norms.py --model <gguf> --lib build\inkling.dll`。
+常用环境变量：`Q4_HOST_KV`（`1` 开启 512K 两级混合主机内存 KV）、`Q4_HOST_KV_HOT`（默认 `16384`）、`Q4_KPL_FP16`（开 `Q4_HOST_KV` 自动启用）、`Q4_TOPK`（`6`/`8`）、`Q4_TOPK_CALIB`（`1`）、`ARCANGEL_MTP_K`（`3`）、`Q4_KV`（`4`）、`Q4_CPU_THREADS`（`10`）。
+复现基准：`python bench\bench_watch_your_norms.py --model <gguf> --lib build\inkling.dll` 或 `python bench\bench_host_kv.py --model <gguf> --n-ctx 524288 --needle-tokens 64000,128000`。
 
 ## 协议
 

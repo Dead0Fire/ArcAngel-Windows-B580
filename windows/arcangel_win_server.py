@@ -294,6 +294,7 @@ def make_combined_handler(server):
                     "model": server.args.name,
                     "n_ctx": server.eng.n_ctx,
                     "kv_bits": server.args.kv_bits,
+                    "host_kv": os.environ.get("Q4_HOST_KV", "0") not in ("", "0"),
                     "engine": "arcangel",
                     "platform": "windows-native",
                 })
@@ -517,7 +518,8 @@ def main():
     ap.add_argument("--assets", default=None)
     ap.add_argument("--n-ctx", type=int, default=262144)
     ap.add_argument("--chunk", type=int, default=512)
-    ap.add_argument("--kv-bits", type=int, default=4, choices=(8, 4))
+    ap.add_argument("--kv-bits", type=int, default=4, choices=(16, 8, 4))
+    ap.add_argument("--host-kv", action="store_true", default=False)
     ap.add_argument("--stash-ram-gb", type=float, default=None)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8082)
@@ -533,6 +535,8 @@ def main():
     ap.add_argument("--spec-draft-k", type=int, default=3)
     ap.add_argument("--spec-min-match", type=int, default=8)
     args = ap.parse_args()
+    if args.host_kv:
+        os.environ["Q4_HOST_KV"] = "1"
 
     server = ink.Server(args)
 
@@ -558,7 +562,8 @@ def main():
             super().handle_error(request, client_address)
 
     httpd = Quiet((args.host, args.port), make_combined_handler(server))
-    print(f"ArcAngel Native Windows server listening on http://{args.host}:{args.port} (ctx={args.n_ctx}, kv={args.kv_bits}-bit)", flush=True)
+    kv_mode = "host-RAM" if os.environ.get("Q4_HOST_KV", "0") not in ("", "0") else "VRAM"
+    print(f"ArcAngel Native Windows server listening on http://{args.host}:{args.port} (ctx={args.n_ctx}, kv={args.kv_bits}-bit {kv_mode})", flush=True)
     httpd.serve_forever()
 
 
