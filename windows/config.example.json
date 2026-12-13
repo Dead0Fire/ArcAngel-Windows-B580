@@ -8,7 +8,7 @@
   "n_ctx": 262144,
   "cache_slots": 0,
   "kv_bits": 4,
-  "chunk": 512,
+  "chunk": 2048,
   "cpu_threads": 10,
   "mtp_k": 3,
   "moe_topk": 6,

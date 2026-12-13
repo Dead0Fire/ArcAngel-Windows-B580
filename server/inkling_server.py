@@ -278,10 +278,66 @@ class Engine:
             old, _ = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
 
+    def _load_q4_prefix(self, toks):
+        """Reuse only the live KV prefix. Snapshots cover recurrent state, NOT the KV rows."""
+        total = len(toks)
+        common = self.lcp(self.tokens, toks)
+        anchor = getattr(self, "_q4_anchor", 0)
+        if anchor > common:
+            anchor = 0
+        saved = getattr(self, "_q4_scores", None)
+        # Generated tokens never overwrite the prompt KV. Restore before reusing logits.
+        if total == self.prompt_len == common and saved is not None:
+            if self.check(self.lib.ink_restore(self.h, self.SNAP_PROMPT)) == total:
+                self.logits[:] = saved
+                self.tokens = list(toks)
+                return 0
+        if common == len(self.tokens) and common < total:
+            start = common
+        elif 0 < self.prompt_len <= common and self.prompt_len < total:
+            start = self.check(self.lib.ink_restore(self.h, self.SNAP_PROMPT))
+            if start != self.prompt_len:
+                raise RuntimeError("unexpected Qwen4 prompt checkpoint position")
+        elif 0 < anchor <= common and anchor < total:
+            start = self.check(self.lib.ink_restore(self.h, 71))
+            if start != anchor:
+                raise RuntimeError("unexpected Qwen4 prefix checkpoint position")
+        else:
+            self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+            start = 0
+        # Keep one bounded tail checkpoint aligned to a native prefill batch.
+        # Never cross a branch or rewind boundary with stale recurrent state.
+        if anchor > start:
+            anchor = 0
+        cut = start + ((total - start - 1) // self.chunk) * self.chunk
+        if cut - start >= max(4096, 2 * self.chunk):
+            self.prefill(toks[start:cut], start)
+            self.check(self.lib.ink_save(self.h, 71, cut))
+            anchor = cut
+            self.prefill(toks[cut:], cut)
+        else:
+            self.prefill(toks[start:], start)
+        self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, total))
+        self._q4_scores = self.logits.copy()
+        self.tokens, self.prompt_len, self._q4_anchor = list(toks), total, anchor
+        return total - start
+
+
+
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
         if len(toks) >= self.n_ctx:
             raise ValueError(f"prompt of {len(toks)} tokens does not fit the {self.n_ctx}-token context")
+        if self.arch == 1 and os.environ.get("ARCANGEL_Q4_PREFIX", "1") == "1":
+            try:
+                return self._load_q4_prefix(toks)
+            except Exception:
+                self.tokens, self.prompt_len = [], 0
+                self._q4_scores, self._q4_anchor = None, 0
+                self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
+                raise
+
+
         lcp = self.lcp(self.tokens, toks)
         best, best_l = None, 0
         for i, (sid, ptoks) in enumerate(self.stash or []):
@@ -569,21 +625,46 @@ class PromptLookupDrafter:
         self.idx = {}
         self.reset(seq)
 
-    def _index_at(self, end):
+    def _index_at(self, end, track=False):
         for n in self.n_grams:
             if end >= n:
-                self.idx[(n, tuple(self.seq[end - n:end]))] = end
+                key = (n, tuple(self.seq[end - n:end]))
+                if track:
+                    self._undo.append((key, self.idx.get(key)))
+                self.idx[key] = end
 
     def reset(self, seq):
         self.seq = list(seq)
+        self._prompt_size = len(seq)
+        self._undo = []
         self.idx = {}
         for end in range(1, len(self.seq)):
             self._index_at(end)
 
+    def reuse_prompt(self, seq):
+        """Undo only generated n-grams. Extend a matching prompt, otherwise rebuild."""
+        for key, old in reversed(self._undo):
+            if old is None:
+                self.idx.pop(key, None)
+            else:
+                self.idx[key] = old
+        self._undo.clear()
+        del self.seq[self._prompt_size:]
+        if len(seq) < len(self.seq) or seq[:len(self.seq)] != self.seq:
+            self.reset(seq)
+            return self
+        first = max(1, len(self.seq))
+        self.seq.extend(seq[len(self.seq):])
+        for end in range(first, len(seq)):
+            self._index_at(end)
+        self._prompt_size = len(seq)
+        return self
+
+
     def append(self, tok):
         self.seq.append(tok)
         if len(self.seq) > 1:
-            self._index_at(len(self.seq) - 1)
+            self._index_at(len(self.seq) - 1, True)
 
     def propose(self, max_k):
         if max_k <= 0:
@@ -894,7 +975,14 @@ class Server:
         copy_long = min(15, getattr(self.eng, "max_check", 8) - 1)
         copy_cur = copy_k
         min_match = int(getattr(self.args, "spec_min_match", 8))
-        drafter = PromptLookupDrafter(toks, min_match=min_match) if spec_copy else None
+        drafter = None
+        if spec_copy:
+            prev = getattr(self, "_prompt_index", None)
+            if prev is not None and prev.min_match == min_match:
+                drafter = prev.reuse_prompt(toks)
+            else:
+                drafter = PromptLookupDrafter(toks, min_match=min_match)
+            self._prompt_index = drafter
         spec_steps = spec_drafted = spec_accepted = 0
         last_gone_check = 0
         n_gen, finish = 0, "length"

@@ -13,6 +13,57 @@ sys.path.insert(0, str(REPO / "server"))
 import inkling_server as srv  # noqa: E402
 
 
+def test_copy_index_reuse_matches_rebuild():
+    base = [1, 2, 3, 4] * 20
+    cached = srv.PromptLookupDrafter(base)
+    for prompt in (base, base + [9], base[:33], [7] * 40, [], base):
+        fresh = srv.PromptLookupDrafter(prompt)
+        cached.reuse_prompt(prompt)
+        assert cached.idx == fresh.idx
+        for token in base:
+            cached.append(token)
+            fresh.append(token)
+            assert cached.propose(7) == fresh.propose(7)
+
+
+def test_q4_live_prefix_branch_and_replay(monkeypatch):
+    monkeypatch.setenv("ARCANGEL_Q4_PREFIX", "1")
+
+    class FakeEngine(srv.Engine):
+        def __init__(self):
+            self.arch, self.chunk, self.n_ctx = 1, 2048, 8192
+            self.lib, self.h = self, None
+            self.tokens, self.kv = [], []
+            self.snapshots = {self.SNAP_ZERO: []}
+            self.logits = np.zeros(1)
+
+        def ink_save(self, handle, slot, pos):
+            self.snapshots[slot] = self.kv[:pos]
+            return 0
+
+        def ink_restore(self, handle, slot):
+            saved = self.snapshots[slot]
+            assert saved == self.kv[:len(saved)]
+            return len(saved)
+
+        def prefill(self, toks, pos):
+            assert toks
+            self.kv[pos:] = toks
+            self.logits[0] = toks[-1]
+
+    engine = FakeEngine()
+    prompt = [1] * 5000
+    assert engine.load_prompt(prompt) == 5000
+    engine.tokens.append(2)
+    engine.prefill([2], 5000)
+    assert engine.load_prompt(prompt) == 0
+    assert engine.logits[0] == 1
+    assert engine.load_prompt(prompt[:-1] + [3]) == 904
+    assert engine.logits[0] == 3
+    assert engine.load_prompt([4]) == 1
+    assert engine.load_prompt(prompt) == 5000
+
+
 class StubTokenizer:
     """Minimal ByteLevel-like tokenizer stub supporting decode(ids, skip_special_tokens=False)."""
 
